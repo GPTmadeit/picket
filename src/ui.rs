@@ -1,0 +1,706 @@
+//! Everything around the scope: header, contact list, track card, event log, footer, overlays.
+
+use crate::app::{App, EvKind, InputKind, Overlay, alt_text};
+use crate::geo;
+use crate::milinfo::Role;
+use crate::scope;
+use crate::theme::{Palette, Rgb};
+use crate::tracks;
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
+
+pub const MIN_W: u16 = 60;
+pub const MIN_H: u16 = 18;
+
+pub const LOGO: [&str; 6] = [
+    "██████╗ ██╗ ██████╗██╗  ██╗███████╗████████╗",
+    "██╔══██╗██║██╔════╝██║ ██╔╝██╔════╝╚══██╔══╝",
+    "██████╔╝██║██║     █████╔╝ █████╗     ██║   ",
+    "██╔═══╝ ██║██║     ██╔═██╗ ██╔══╝     ██║   ",
+    "██║     ██║╚██████╗██║  ██╗███████╗   ██║   ",
+    "╚═╝     ╚═╝ ╚═════╝╚═╝  ╚═╝╚══════╝   ╚═╝   ",
+];
+
+/// Writes clipped text, leaving the background alone. Returns the column after it.
+fn text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, s: &str, fg: Rgb, bold: bool) -> u16 {
+    let mut cx = x;
+    for ch in s.chars() {
+        if cx >= max_x {
+            break;
+        }
+        if let Some(c) = buf.cell_mut((cx, y)) {
+            c.set_char(ch).set_fg(fg.color());
+            if bold {
+                c.modifier.insert(Modifier::BOLD);
+            }
+        }
+        cx += 1;
+    }
+    cx
+}
+
+fn text_bg(buf: &mut Buffer, x: u16, y: u16, max_x: u16, s: &str, fg: Rgb, bg: Rgb, bold: bool) -> u16 {
+    let end = text(buf, x, y, max_x, s, fg, bold);
+    for cx in x..end {
+        if let Some(c) = buf.cell_mut((cx, y)) {
+            c.set_bg(bg.color());
+        }
+    }
+    end
+}
+
+fn right(buf: &mut Buffer, right_edge: u16, y: u16, s: &str, fg: Rgb, bold: bool) -> u16 {
+    let x = right_edge.saturating_sub(s.chars().count() as u16);
+    text(buf, x, y, right_edge, s, fg, bold);
+    x
+}
+
+fn fill(buf: &mut Buffer, r: Rect, bg: Color) {
+    let r = buf.area().intersection(r);
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.set_char(' ').set_bg(bg).set_fg(Color::Reset);
+                c.modifier = Modifier::empty();
+            }
+        }
+    }
+}
+
+/// A double-line box. A solid background is used for pop-ups so the scope doesn't show through.
+fn frame_box(buf: &mut Buffer, r: Rect, pal: &Palette, title: &str, solid: bool) {
+    if r.width < 4 || r.height < 2 {
+        return;
+    }
+    if solid {
+        fill(buf, r, pal.bg.color());
+    }
+    let c = pal.panel;
+    let (rx, by) = (r.right() - 1, r.bottom() - 1);
+    for x in r.x + 1..rx {
+        text(buf, x, r.y, x + 1, "═", c, false);
+        text(buf, x, by, x + 1, "═", c, false);
+    }
+    for y in r.y + 1..by {
+        text(buf, r.x, y, r.x + 1, "║", c, false);
+        text(buf, rx, y, rx + 1, "║", c, false);
+    }
+    text(buf, r.x, r.y, r.x + 1, "╔", c, false);
+    text(buf, rx, r.y, rx + 1, "╗", c, false);
+    text(buf, r.x, by, r.x + 1, "╚", c, false);
+    text(buf, rx, by, rx + 1, "╝", c, false);
+    if !title.is_empty() {
+        let x = text(buf, r.x + 2, r.y, rx, " ", c, false);
+        let x = text(buf, x, r.y, rx, title, pal.text_hi, true);
+        text(buf, x, r.y, rx, " ", c, false);
+    }
+}
+
+fn divider(buf: &mut Buffer, r: Rect, y: u16, pal: &Palette, title: &str, right_note: &str) {
+    let rx = r.right() - 1;
+    text(buf, r.x, y, r.x + 1, "╠", pal.panel, false);
+    for x in r.x + 1..rx {
+        text(buf, x, y, x + 1, "═", pal.panel, false);
+    }
+    text(buf, rx, y, rx + 1, "╣", pal.panel, false);
+    if !title.is_empty() {
+        let x = text(buf, r.x + 2, y, rx, " ", pal.panel, false);
+        let x = text(buf, x, y, rx, title, pal.text_hi, true);
+        text(buf, x, y, rx, " ", pal.panel, false);
+    }
+    if !right_note.is_empty() {
+        let w = right_note.chars().count() as u16 + 2;
+        let x = rx.saturating_sub(w + 1);
+        let x = text(buf, x, y, rx, " ", pal.panel, false);
+        let x = text(buf, x, y, rx, right_note, pal.text_dim, false);
+        text(buf, x, y, rx, " ", pal.panel, false);
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    draw_buf(buf, area, app);
+}
+
+pub fn draw_buf(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let pal = app.palette.clone();
+    if area.width < MIN_W || area.height < MIN_H {
+        let msg = format!("PICKET NEEDS {MIN_W}x{MIN_H} OR MORE (THIS IS {}x{})", area.width, area.height);
+        let y = area.y + area.height / 2;
+        let x = area.x + area.width.saturating_sub(msg.chars().count() as u16) / 2;
+        text(buf, x, y, area.right(), &msg, pal.text, true);
+        return;
+    }
+    let panel_w = if app.panel && area.width >= 100 { (area.width / 4).clamp(40, 50) } else { 0 };
+    let scope_r = Rect::new(area.x, area.y + 1, area.width - panel_w, area.height - 2);
+    let panel_r = Rect::new(area.right() - panel_w, area.y + 1, panel_w, area.height - 2);
+    app.scope_rect = scope_r;
+    let mut cache = std::mem::take(&mut app.scope);
+    scope::draw(buf, scope_r, app, &mut cache, app.now);
+    if let Some(g) = cache.geom {
+        app.reach = g.reach_nm();
+    }
+    app.scope = cache;
+    app.list_hits.clear();
+    if panel_w > 0 {
+        panel(buf, panel_r, app, &pal);
+    }
+    header(buf, Rect::new(area.x, area.y, area.width, 1), app, &pal);
+    footer(buf, Rect::new(area.x, area.bottom() - 1, area.width, 1), app, &pal);
+    overlay(buf, area, app, &pal);
+}
+
+fn header(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
+    let y = r.y;
+    let max = r.right();
+    let utc = chrono::DateTime::from_timestamp(app.now as i64, 0).unwrap_or_else(chrono::Utc::now);
+    let local = utc.with_timezone(&chrono::Local);
+    let clock = if r.width >= 120 {
+        format!(" {}  {}Z  LCL {} ", utc.format("%d %b %Y").to_string().to_uppercase(), utc.format("%H:%M:%S"), local.format("%H:%M"))
+    } else {
+        format!(" {}Z ", utc.format("%H:%M:%S"))
+    };
+    let mut right_x = max.saturating_sub(clock.chars().count() as u16);
+    text(buf, right_x, y, max, &clock, pal.text_hi, false);
+    if app.demo {
+        right_x = right_x.saturating_sub(7);
+        text_bg(buf, right_x, y, right_x + 6, " DEMO ", pal.bg, pal.warn, true);
+    }
+    // Left side, shortened to whatever room the clock leaves.
+    let lmax = right_x.saturating_sub(1);
+    let ao = if app.cfg.mask_position { "MASKED".to_string() } else { app.home_label.to_uppercase() };
+    let full = 4 + 6 + 25 + 5 + ao.chars().count() as u16 + 1;
+    let mut x = text(buf, r.x, y, lmax, " ◢◤ ", pal.accent, true);
+    x = text(buf, x, y, lmax, "PICKET", pal.text_hi, true);
+    if r.x + full <= lmax {
+        x = text(buf, x, y, lmax, " // MIL AIR SURVEILLANCE ", pal.text_dim, false);
+    } else {
+        x = text(buf, x, y, lmax, " ", pal.text_dim, false);
+    }
+    x = text(buf, x, y, lmax, "═ AO ", pal.panel, false);
+    x = text(buf, x, y, lmax, &ao, pal.text, true);
+    x = text(buf, x, y, lmax, " ", pal.panel, false);
+    for cx in x..right_x {
+        text(buf, cx, y, cx + 1, "═", pal.panel, false);
+    }
+}
+
+fn footer(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
+    let y = r.y;
+    let max = r.right();
+    let keys: &[(&str, &str)] = &[
+        ("+/-", "zoom"),
+        ("←↑↓→", "pan"),
+        ("tab", "select"),
+        ("f", "follow"),
+        ("g", "goto"),
+        ("/", "filter"),
+        ("m", "map"),
+        ("t", "theme"),
+        ("s", "sweep"),
+        ("?", "help"),
+        ("q", "quit"),
+    ];
+    // Feed state on the right.
+    let mut status: Vec<(String, Rgb)> = vec![];
+    if let Some(v) = &app.update_available {
+        status.push((format!(" UPDATE {v}: picket update "), pal.warn));
+    }
+    if app.demo {
+        status.push(("SIMULATED ".into(), pal.warn));
+    } else if app.statuses.is_empty() {
+        status.push(("CONNECTING… ".into(), pal.text_dim));
+    } else {
+        for s in &app.statuses {
+            let (dot, c) = if s.ok { ("●", pal.accent) } else { ("○", pal.alert) };
+            status.push((format!("{} ", s.id.name().to_uppercase()), pal.text_dim));
+            status.push((format!("{dot} "), c));
+        }
+        if let Some(t) = app.last_snapshot {
+            let age = (app.now - t).max(0.0);
+            let c = if age > 30.0 { pal.alert } else { pal.text_dim };
+            status.push((format!("{:.0}s ", age), c));
+        }
+    }
+    let status_w: u16 = status.iter().map(|(s, _)| s.chars().count() as u16).sum();
+    let keys_end = max.saturating_sub(status_w + 1);
+    let mut x = r.x + 1;
+    for (k, what) in keys {
+        let need = (k.chars().count() + what.chars().count() + 3) as u16;
+        if x + need > keys_end {
+            break;
+        }
+        x = text(buf, x, y, keys_end, k, pal.accent, true);
+        x = text(buf, x, y, keys_end, &format!(" {what}  "), pal.text_dim, false);
+    }
+    let mut sx = max.saturating_sub(status_w);
+    for (s, c) in status {
+        sx = text(buf, sx, y, max, &s, c, false);
+    }
+}
+
+fn sparkline(vals: &[i32], width: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if vals.is_empty() || width == 0 {
+        return String::new();
+    }
+    let take = &vals[vals.len().saturating_sub(width)..];
+    let (lo, hi) = (*take.iter().min().unwrap_or(&0), *take.iter().max().unwrap_or(&0));
+    let span = (hi - lo).max(500) as f64;
+    take.iter().map(|v| BARS[(((v - lo) as f64 / span) * 7.0).round().clamp(0.0, 7.0) as usize]).collect()
+}
+
+fn fmt_secs(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 3600 { format!("{}h{:02}m", s / 3600, (s % 3600) / 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
+    let now = app.now;
+    let n = app.visible.len();
+    frame_box(buf, r, pal, &format!("CONTACTS {n}"), false);
+    let iw = r.width - 2;
+    let ix = r.x + 1;
+    let max = r.right() - 1;
+    let inner_h = r.height.saturating_sub(2);
+    let log_h = (inner_h / 4).clamp(3, 10);
+    let card_h: u16 = if app.selected.is_some() { 13 } else { 3 };
+    let list_h = inner_h.saturating_sub(log_h + card_h + 2);
+    let card_h = if list_h < 4 { inner_h.saturating_sub(log_h + 2 + 4).min(card_h) } else { card_h };
+    let list_h = inner_h.saturating_sub(log_h + card_h + 2);
+    let wide = iw >= 42;
+
+    // Contact list.
+    let mut y = r.y + 1;
+    let head = if wide {
+        format!("   {:<8} {:<4} {:<3} {:<3}  {:>3} {:>3} {:>5}", "CALLSIGN", "TYPE", "ROL", "ALT", "GS", "BRG", "RNG")
+    } else {
+        format!("   {:<8} {:<4} {:<3}  {:>3} {:>3} {:>5}", "CALLSIGN", "TYPE", "ALT", "GS", "BRG", "RNG")
+    };
+    text(buf, ix, y, max, &head, pal.text_dim, false);
+    y += 1;
+    let mut rows = list_h.saturating_sub(1) as usize;
+    if n > rows {
+        rows = rows.saturating_sub(1); // the last line says how many more there are
+    }
+    let sel_i = app.selected_index();
+    let offset = match sel_i {
+        Some(i) if i >= rows => i + 1 - rows,
+        _ => 0,
+    };
+    let mut hits = vec![];
+    for (i, v) in app.visible.iter().enumerate().skip(offset).take(rows) {
+        let Some(t) = app.tracks.get(&v.hex) else { continue };
+        let selected = sel_i == Some(i);
+        let stale = t.is_stale(now);
+        let emerg = t.emergency().is_some();
+        let ident: String = t.c.ident().chars().take(8).collect();
+        let typ: String = t.type_label().chars().take(4).collect();
+        let alt = if t.on_ground() { "GND".to_string() } else { t.alt_ft().map(|a| format!("{:03}", (a.max(0) + 50) / 100)).unwrap_or("---".into()) };
+        let tr = match t.c.vrate {
+            Some(v) if v > 400 => '↑',
+            Some(v) if v < -400 => '↓',
+            _ => ' ',
+        };
+        let gs = t.c.gs.map(|g| format!("{g:>3.0}")).unwrap_or("  -".into());
+        let rng = scope::fmt_nm((v.range * 10.0).round() / 10.0);
+        let line = if wide {
+            format!("{}{} {ident:<8} {typ:<4} {} {alt}{tr} {gs} {:03.0} {rng:>5}", if selected { '▶' } else { ' ' }, t.info.role.symbol(), t.info.role.code(), v.bearing)
+        } else {
+            format!("{}{} {ident:<8} {typ:<4} {alt}{tr} {gs} {:03.0} {rng:>5}", if selected { '▶' } else { ' ' }, t.info.role.symbol(), v.bearing)
+        };
+        let fg = if emerg {
+            pal.alert
+        } else if selected {
+            pal.text_hi
+        } else if stale {
+            pal.text_dim
+        } else {
+            pal.text
+        };
+        if selected {
+            let pad = format!("{line:<w$}", w = iw as usize);
+            text_bg(buf, ix, y, max, &pad, fg, pal.select_bg, true);
+        } else {
+            text(buf, ix, y, max, &line, fg, false);
+        }
+        hits.push((ix, y, iw, v.hex.clone()));
+        y += 1;
+    }
+    if n == 0 {
+        let msg = if app.snapshots == 0 { "  waiting for the first feed update" } else { "  no military traffic in range" };
+        text(buf, ix, y, max, msg, pal.text_dim, false);
+    } else if n > rows {
+        let more = format!("  +{} more · tab scrolls, zoom narrows", n - rows);
+        text(buf, ix, y, max, &more, pal.text_dim, false);
+    }
+    app.list_hits = hits;
+
+    // Track card.
+    let card_y = r.y + 1 + list_h;
+    let title = if app.follow { "TRACK · FOLLOWING" } else { "TRACK" };
+    divider(buf, r, card_y, pal, title, "");
+    let mut y = card_y + 1;
+    let card_end = card_y + 1 + card_h;
+    let line = |buf: &mut Buffer, y: &mut u16, parts: &[(&str, Rgb, bool)]| {
+        if *y >= card_end {
+            return;
+        }
+        let mut x = ix + 1;
+        for (s, c, b) in parts {
+            x = text(buf, x, *y, max, s, *c, *b);
+        }
+        *y += 1;
+    };
+    match app.selected.as_ref().and_then(|h| app.tracks.get(h)) {
+        None => {
+            line(buf, &mut y, &[("no track selected", pal.text_dim, false)]);
+            line(buf, &mut y, &[("tab", pal.accent, true), (" next   ", pal.text_dim, false), ("click", pal.accent, true), (" a blip", pal.text_dim, false)]);
+        }
+        Some(t) => {
+            let v = app.visible.iter().find(|v| v.hex == t.c.hex);
+            let ident = t.c.ident();
+            let role = format!("{} {}", t.info.role.symbol(), t.info.role.name());
+            let gap = (iw as usize).saturating_sub(ident.chars().count() + role.chars().count() + 3);
+            line(buf, &mut y, &[(&ident, pal.text_hi, true), (&" ".repeat(gap), pal.text, false), (&role, pal.accent, false)]);
+            let name: String = t.type_name().to_uppercase().chars().take(iw as usize - 2).collect();
+            line(buf, &mut y, &[(&name, pal.text, false)]);
+            let mut ids = format!("HEX {}", t.c.hex.to_uppercase());
+            if let Some(reg) = &t.c.reg {
+                ids.push_str(&format!("  REG {reg}"));
+            }
+            if let Some(c) = t.country {
+                ids.push_str(&format!("  {c}"));
+            }
+            if let Some(ty) = &t.c.icao_type {
+                ids.push_str(&format!("  {ty}"));
+            }
+            line(buf, &mut y, &[(&ids, pal.text_dim, false)]);
+            let opr = match (&t.c.operator, &t.c.year) {
+                (Some(o), Some(yr)) => format!("OPR {} ({yr})", o.to_uppercase()),
+                (Some(o), None) => format!("OPR {}", o.to_uppercase()),
+                (None, _) if crate::milinfo::is_us_military_block(&t.c.hex) => "OPR US MILITARY".into(),
+                _ => "OPR UNKNOWN".into(),
+            };
+            let opr: String = opr.chars().take(iw as usize - 2).collect();
+            line(buf, &mut y, &[(&opr, pal.text_dim, false)]);
+            let mut alt = format!("ALT {}", alt_text(t.alt_ft(), t.on_ground()));
+            if let Some(vr) = t.c.vrate
+                && vr.abs() >= 100
+            {
+                alt.push_str(&format!(" {}{:+}", if vr > 0 { '↑' } else { '↓' }, vr));
+            }
+            if let Some(s) = t.c.sel_alt {
+                alt.push_str(&format!("  SEL {}", alt_text(Some(s), false)));
+            }
+            line(buf, &mut y, &[(&alt, pal.text, false)]);
+            let mut spd = format!("SPD {}", t.c.gs.map(|g| format!("{g:.0} KT")).unwrap_or("---".into()));
+            if let Some(m) = t.c.mach {
+                spd.push_str(&format!(" M{m:.2}"));
+            }
+            if let Some(trk) = t.c.track {
+                spd.push_str(&format!("  TRK {trk:03.0}°"));
+            }
+            line(buf, &mut y, &[(&spd, pal.text, false)]);
+            let age = t.pos_age(now);
+            let freshness = if t.c.pos_is_last_known {
+                ("LAST KNOWN".to_string(), pal.warn)
+            } else if t.is_stale(now) {
+                (format!("STALE {}", fmt_secs(age)), pal.warn)
+            } else {
+                (format!("AGE {age:.0}s"), pal.text_dim)
+            };
+            let sq = t.c.squawk.clone().unwrap_or("----".into());
+            let sq_c = if t.emergency().is_some() { pal.alert } else { pal.text };
+            line(buf, &mut y, &[("SQK ", pal.text, false), (&sq, sq_c, t.emergency().is_some()), (&format!("  {}  ", t.c.source.label()), pal.text_dim, false), (&freshness.0, freshness.1, false)]);
+            if let Some(v) = v {
+                let held = format!("  HELD {}", fmt_secs(now - t.first_seen));
+                let rng = format!("RNG {} NM  BRG {:03.0}°", scope::fmt_nm((v.range * 10.0).round() / 10.0), v.bearing);
+                let fits = rng.chars().count() + held.chars().count() < iw as usize - 1;
+                line(buf, &mut y, &[(&rng, pal.text, false), (if fits { &held } else { "" }, pal.text_dim, false)]);
+                let cpa = match (t.c.gs, t.c.track) {
+                    (Some(gs), Some(trk)) if !t.on_ground() => tracks::cpa(v.pos, gs, trk, app.home),
+                    _ => None,
+                };
+                match cpa {
+                    Some((d, secs)) if secs < 3.0 * 3600.0 => {
+                        let c = if d < app.cfg.alert_radius_nm { pal.warn } else { pal.text };
+                        line(buf, &mut y, &[(&format!("CPA {} NM IN {}", scope::fmt_nm((d * 10.0).round() / 10.0), fmt_secs(secs)), c, false)]);
+                    }
+                    _ => line(buf, &mut y, &[("CPA OPENING", pal.text_dim, false)]),
+                }
+                if app.cfg.mask_position {
+                    line(buf, &mut y, &[("POS MASKED", pal.text_dim, false)]);
+                } else {
+                    line(buf, &mut y, &[(&format!("POS {}", geo::fmt_dm(v.pos)), pal.text_dim, false)]);
+                    if let Some(m) = crate::mgrs::to_mgrs(v.pos.lat, v.pos.lon) {
+                        line(buf, &mut y, &[(&format!("MGRS {m}"), pal.text_dim, false)]);
+                    }
+                }
+            }
+            let alts: Vec<i32> = t.hist.iter().filter_map(|h| h.alt).collect();
+            if alts.len() >= 2 {
+                let spark = sparkline(&alts, iw as usize - 8);
+                line(buf, &mut y, &[("PROF ", pal.text_dim, false), (&spark, pal.accent, false)]);
+            }
+        }
+    }
+
+    // Event log.
+    let log_y = card_y + 1 + card_h;
+    divider(buf, r, log_y, pal, "LOG", "");
+    let lines: Vec<_> = app.log.iter().rev().take(log_h as usize).collect();
+    for (i, l) in lines.iter().rev().enumerate() {
+        let y = log_y + 1 + i as u16;
+        if y >= r.bottom() - 1 {
+            break;
+        }
+        let ts = chrono::DateTime::from_timestamp(l.t as i64, 0).map(|d| d.format("%H:%M:%S").to_string()).unwrap_or_default();
+        let c = match l.kind {
+            EvKind::Emergency => pal.alert,
+            EvKind::Close | EvKind::Warn => pal.warn,
+            EvKind::New => pal.accent,
+            EvKind::Lost => pal.text_dim,
+            EvKind::Info => pal.info,
+        };
+        let mut x = text(buf, ix + 1, y, max, &ts, pal.text_dim, false);
+        x = text(buf, x + 1, y, max, l.kind.tag(), c, true);
+        let body = if app.cfg.mask_position && l.text.starts_with("AO SET") { "AO SET (MASKED)".to_string() } else { l.text.clone() };
+        text(buf, x + 1, y, max, &body, pal.text, false);
+    }
+}
+
+fn center_box(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+fn overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
+    match &app.overlay {
+        Overlay::None => {}
+        Overlay::Help => help(buf, area, app, pal),
+        Overlay::Layers => layers(buf, area, app, pal),
+        Overlay::Input { kind, text: t, error } => input(buf, area, app, pal, kind, t, error.as_deref()),
+        Overlay::Intro { start } => intro(buf, area, app, pal, app.now - start),
+    }
+}
+
+fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
+    let r = center_box(area, 78, 31);
+    frame_box(buf, r, pal, "PICKET · KEYS", true);
+    let keys: &[(&str, &str)] = &[
+        ("+ - [ ] wheel", "zoom the range in and out"),
+        ("arrows, drag", "pan (shift: further); c recentres on home"),
+        ("tab n / N", "next / previous track, nearest first"),
+        ("click", "select the blip or list row under the mouse"),
+        ("enter / f", "centre on the selected track / follow it"),
+        ("esc", "clear the filter, then the selection"),
+        ("g", "go to an address, a place, or lat, lon"),
+        ("/", "filter by callsign, type, role, country or reg"),
+        ("l", "data tags: full, brief, off"),
+        ("m", "map layers: coast, borders, states, cities, bases"),
+        ("s  < >", "sweep on/off, slower / faster"),
+        ("o", "open scope: draw past the circle to the edges"),
+        ("t", "next colour theme (omarchy follows your desktop)"),
+        ("b  p  P", "alert bell, side panel, mask your position"),
+        ("q", "quit (settings are saved)"),
+    ];
+    let mut y = r.y + 2;
+    let max = r.right() - 2;
+    let last = r.bottom().saturating_sub(3);
+    for (k, what) in keys {
+        if y > last {
+            break;
+        }
+        let x = text(buf, r.x + 3, y, max, &format!("{k:<15}"), pal.accent, true);
+        text(buf, x + 1, y, max, what, pal.text, false);
+        y += 1;
+    }
+    y += 1;
+    if y + 4 > last {
+        text(buf, r.x + 3, r.bottom() - 2, max, "(make the window taller for the legend) · any key closes", pal.text_dim, false);
+        return;
+    }
+    text(buf, r.x + 3, y, max, "SYMBOLS", pal.text_hi, true);
+    y += 1;
+    let mut x = r.x + 3;
+    for role in Role::ALL {
+        let item = format!("{} {}  ", role.symbol(), role.code());
+        if x + item.chars().count() as u16 > max {
+            y += 1;
+            x = r.x + 3;
+        }
+        let nx = text(buf, x, y, max, &role.symbol().to_string(), pal.blip, true);
+        x = text(buf, nx, y, max, &format!(" {}  ", role.code()), pal.text_dim, false);
+    }
+    y += 1;
+    let legend = "⌂ home   ⊕ military airfield   · city   [◆] selected";
+    text(buf, r.x + 3, y, max, legend, pal.text_dim, false);
+    y += 1;
+    text(buf, r.x + 3, y, max, "tags: CALLSIGN TYPE / ALT(100s ft) ↑↓ GROUND SPEED(kt)", pal.text_dim, false);
+    y += 2;
+    if y > last {
+        text(buf, r.x + 3, r.bottom() - 2, max, "any key closes", pal.text_dim, false);
+        return;
+    }
+    text(buf, r.x + 3, y, max, "DATA LINK", pal.text_hi, true);
+    for st in &app.statuses {
+        y += 1;
+        if y > last {
+            break;
+        }
+        let x = text(buf, r.x + 3, y, max, &format!("{:<10}", st.id.name()), pal.accent, true);
+        let line = if st.ok {
+            format!("OK   {} aircraft, {} ms", st.count, st.latency_ms)
+        } else {
+            let since = st.last_ok.map(|t| format!(", last good {:.0}s ago", (app.now - t).max(0.0))).unwrap_or_default();
+            format!("DOWN {}{since}", st.error.clone().unwrap_or_default())
+        };
+        let line: String = line.chars().take((max - x) as usize).collect();
+        text(buf, x, y, max, &line, if st.ok { pal.text } else { pal.alert }, false);
+    }
+    if app.demo && y < last {
+        y += 1;
+        text(buf, r.x + 3, y, max, "simulator: invented traffic, not real aircraft", pal.warn, false);
+    }
+    text(buf, r.x + 3, r.bottom() - 2, max, "any key closes", pal.text_dim, false);
+}
+
+fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
+    let r = center_box(area, 40, 13);
+    frame_box(buf, r, pal, "MAP LAYERS", true);
+    let l = &app.cfg.layers;
+    let items = [
+        ("coastlines & lakes", l.coast),
+        ("country borders", l.borders),
+        ("state & province lines", l.states),
+        ("cities", l.cities),
+        ("military airfields", l.bases),
+        ("range rings", l.rings),
+        ("history trails", l.trails),
+        ("velocity vectors", l.vectors),
+    ];
+    let max = r.right() - 2;
+    for (i, (name, on)) in items.iter().enumerate() {
+        let y = r.y + 2 + i as u16;
+        let x = text(buf, r.x + 3, y, max, &format!("{} ", i + 1), pal.accent, true);
+        let x = text(buf, x, y, max, if *on { "[■] " } else { "[ ] " }, if *on { pal.accent } else { pal.text_dim }, true);
+        text(buf, x, y, max, name, if *on { pal.text } else { pal.text_dim }, false);
+    }
+    text(buf, r.x + 3, r.bottom() - 2, max, "1-8 toggle · any other key closes", pal.text_dim, false);
+}
+
+fn input(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, kind: &InputKind, t: &str, error: Option<&str>) {
+    let r = center_box(area, 80, 11);
+    let (title, prompt, hint) = match kind {
+        InputKind::Goto => (
+            if app.home_set { "SET AREA OF OPERATIONS" } else { "WELCOME · SET YOUR AREA OF OPERATIONS" },
+            "Address, town, or lat, lon:",
+            if app.home_set { "enter to look it up · esc to cancel" } else { "enter to look it up · esc for a CONUS overview" },
+        ),
+        InputKind::Filter => ("FILTER TRACKS", "Show only tracks matching (callsign, type, role, country):", "enter to apply · empty clears it · esc to cancel"),
+    };
+    frame_box(buf, r, pal, title, true);
+    let max = r.right() - 2;
+    text(buf, r.x + 3, r.y + 2, max, prompt, pal.text, false);
+    let field_w = (r.width - 6) as usize;
+    let shown: String = {
+        let chars: Vec<char> = t.chars().collect();
+        let start = chars.len().saturating_sub(field_w - 2);
+        chars[start..].iter().collect()
+    };
+    let cursor = if (app.now * 2.0) as i64 % 2 == 0 { "█" } else { " " };
+    let x = text_bg(buf, r.x + 3, r.y + 4, max, &format!("> {shown}"), pal.text_hi, pal.select_bg, true);
+    let x = text_bg(buf, x, r.y + 4, max, cursor, pal.accent, pal.select_bg, false);
+    let rest = (r.x + 3 + field_w as u16).saturating_sub(x);
+    text_bg(buf, x, r.y + 4, max, &" ".repeat(rest as usize), pal.text, pal.select_bg, false);
+    if app.geocoding {
+        let dots = ".".repeat(((app.now * 3.0) as usize) % 4);
+        text(buf, r.x + 3, r.y + 6, max, &format!("LOCATING{dots}"), pal.accent, true);
+    } else if let Some(e) = error {
+        let e: String = e.chars().take(field_w).collect();
+        text(buf, r.x + 3, r.y + 6, max, &e, pal.alert, false);
+    } else if *kind == InputKind::Goto {
+        text(buf, r.x + 3, r.y + 6, max, "e.g. Colorado Springs, CO   ·   39.74, -104.99   ·   38°53'N 77°02'W", pal.text_dim, false);
+    }
+    if *kind == InputKind::Goto {
+        text(buf, r.x + 3, r.y + 7, max, "Looked up once on OpenStreetMap; the result is kept only on this PC.", pal.text_dim, false);
+    }
+    text(buf, r.x + 3, r.bottom() - 2, max, hint, pal.text_dim, false);
+}
+
+fn intro(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, t: f64) {
+    let r = center_box(area, 58, 18);
+    frame_box(buf, r, pal, "", true);
+    let max = r.right() - 1;
+    let lx = r.x + (r.width.saturating_sub(44)) / 2;
+    for (i, row) in LOGO.iter().enumerate() {
+        if t > i as f64 * 0.06 {
+            text(buf, lx, r.y + 1 + i as u16, max, row, pal.accent, true);
+        }
+    }
+    let sub = format!("MIL-AIR SURVEILLANCE SCOPE · v{}", env!("CARGO_PKG_VERSION"));
+    if t > 0.4 {
+        let x = r.x + (r.width.saturating_sub(sub.chars().count() as u16)) / 2;
+        text(buf, x, r.y + 8, max, &sub, pal.text_dim, false);
+    }
+    let pts: usize = app.map.detail.iter().map(|l| l.pts.len()).sum();
+    let feeds = if app.demo { "SIMULATOR".to_string() } else { app.cfg.feeds.iter().map(|f| f.to_uppercase()).collect::<Vec<_>>().join(" + ") };
+    let feed_ok = app.demo || app.snapshots > 0;
+    let ao = if app.cfg.mask_position { "MASKED".into() } else { app.home_label.to_uppercase() };
+    let steps: [(f64, String, String, bool); 4] = [
+        (0.6, "CARTOGRAPHY".into(), format!("{:.2}M PTS", pts as f64 / 1e6), true),
+        (0.9, "AREA OF OPS".into(), ao, true),
+        (1.2, "DATA LINK".into(), feeds, feed_ok),
+        (1.5, "SWEEP".into(), format!("{:.1} S / {:.0} RPM", app.cfg.sweep_seconds, 60.0 / app.cfg.sweep_seconds), true),
+    ];
+    for (i, (at, what, val, ok)) in steps.iter().enumerate() {
+        if t < *at {
+            continue;
+        }
+        let y = r.y + 10 + i as u16;
+        let label = format!("> {what} ");
+        let dots_w = 22usize.saturating_sub(label.chars().count());
+        let x = text(buf, r.x + 4, y, max, &label, pal.text, false);
+        let x = text(buf, x, y, max, &".".repeat(dots_w), pal.text_dim, false);
+        let val: String = val.chars().take(20).collect();
+        let x = text(buf, x + 1, y, max, &val, pal.text_hi, false);
+        let (st, c) = if *ok { ("OK", pal.accent) } else { ("...", pal.warn) };
+        right(buf, max - 3, y, st, c, true);
+        let _ = x;
+    }
+    if t > 1.85 {
+        let msg = "RADAR ONLINE";
+        let blink = (t * 4.0) as i64 % 2 == 0;
+        let x = r.x + (r.width.saturating_sub(msg.chars().count() as u16)) / 2;
+        text(buf, x, r.y + 15, max, msg, if blink { pal.text_hi } else { pal.accent }, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_rows_line_up() {
+        let w = LOGO[0].chars().count();
+        assert!(LOGO.iter().all(|r| r.chars().count() == w));
+    }
+
+    #[test]
+    fn sparkline_scales_to_its_range() {
+        assert_eq!(sparkline(&[0, 1000, 2000], 10), "▁▅█");
+        assert_eq!(sparkline(&[5000, 5000], 10), "▁▁", "flat stays flat");
+        assert_eq!(sparkline(&[1, 2, 3, 4], 2).chars().count(), 2, "keeps the newest");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_secs(252.0), "4:12");
+        assert_eq!(fmt_secs(3725.0), "1h02m");
+    }
+}

@@ -1,0 +1,948 @@
+//! The scope: a plan position indicator drawn in braille dots (2x4 per cell), with a rotating
+//! sweep and phosphor afterglow, a map overlay, range rings, a bearing scale, and data-tagged
+//! targets that light up as the beam passes them.
+
+use crate::app::{App, LabelMode};
+use crate::geo::{self, GeoBox, Projection};
+use crate::mapdata::{Kind, PlaceKind};
+use crate::theme::{Palette, Rgb};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
+use std::f64::consts::TAU;
+
+const BRAILLE: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+/// Degrees behind the beam over which the afterglow falls to 1/e.
+const GLOW_TAU: f32 = 22.0;
+const GLOW_LEVELS: f32 = 9.0;
+
+#[derive(Clone, Default)]
+pub struct Dots {
+    w: usize,
+    h: usize,
+    pub bits: Vec<u8>,
+}
+
+impl Dots {
+    fn reset(&mut self, w: usize, h: usize) {
+        self.w = w;
+        self.h = h;
+        self.bits.clear();
+        self.bits.resize(w * h, 0);
+    }
+
+    #[inline]
+    fn set(&mut self, x: f64, y: f64) {
+        if !(x >= 0.0 && y >= 0.0) {
+            return;
+        }
+        let (px, py) = (x as usize, y as usize);
+        if px >= self.w * 2 || py >= self.h * 4 {
+            return;
+        }
+        self.bits[(py >> 2) * self.w + (px >> 1)] |= BRAILLE[py & 3][px & 1];
+    }
+}
+
+/// Where the scope sits in dot ("pixel") space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geom {
+    pub w: u16,
+    pub h: u16,
+    pub pw: f64,
+    pub ph: f64,
+    pub cx: f64,
+    pub cy: f64,
+    /// Radius of the range circle in dots, horizontally and vertically.
+    pub rx: f64,
+    pub ry: f64,
+    pub range_nm: f64,
+    /// Physical width / height of one dot.
+    pub aspect: f64,
+    pub open: bool,
+}
+
+impl Geom {
+    pub fn new(w: u16, h: u16, aspect: f64, range_nm: f64, open: bool) -> Geom {
+        let (pw, ph) = (w as f64 * 2.0, h as f64 * 4.0);
+        // Leave room outside the circle for the bearing numbers.
+        let (mx, my) = (10.0f64.min(pw * 0.12), 5.0f64.min(ph * 0.1));
+        let avail_w = (pw - 2.0 * mx).max(4.0) * aspect;
+        let avail_h = (ph - 2.0 * my).max(4.0);
+        let r = (avail_w.min(avail_h) / 2.0).max(2.0);
+        Geom { w, h, pw, ph, cx: pw / 2.0, cy: ph / 2.0, rx: r / aspect, ry: r, range_nm, aspect, open }
+    }
+    pub fn sx(&self) -> f64 {
+        self.rx / self.range_nm
+    }
+    pub fn sy(&self) -> f64 {
+        self.ry / self.range_nm
+    }
+    pub fn px(&self, east: f64, north: f64) -> (f64, f64) {
+        (self.cx + east * self.sx(), self.cy - north * self.sy())
+    }
+    /// Distance from the centre as a fraction of the range circle.
+    pub fn rnorm(&self, x: f64, y: f64) -> f64 {
+        (((x - self.cx) / self.rx).powi(2) + ((y - self.cy) / self.ry).powi(2)).sqrt()
+    }
+    pub fn on_canvas(&self, x: f64, y: f64) -> bool {
+        x >= 0.0 && y >= 0.0 && x < self.pw && y < self.ph
+    }
+    pub fn visible(&self, x: f64, y: f64) -> bool {
+        self.on_canvas(x, y) && (self.open || self.rnorm(x, y) <= 1.0)
+    }
+    /// Nautical miles per dot (vertically).
+    pub fn nm_per_px(&self) -> f64 {
+        self.range_nm / self.ry
+    }
+    /// How far from the centre anything on screen can be.
+    pub fn reach_nm(&self) -> f64 {
+        if self.open { (self.cx / self.sx()).hypot(self.cy / self.sy()) } else { self.range_nm }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pat {
+    mask: u32,
+    period: u32,
+}
+
+const SOLID: Pat = Pat { mask: 1, period: 1 };
+const DASHED: Pat = Pat { mask: 0b0111, period: 5 };
+const DOTTED: Pat = Pat { mask: 1, period: 2 };
+const SPARSE: Pat = Pat { mask: 1, period: 5 };
+
+impl Pat {
+    #[inline]
+    fn on(self, c: u32) -> bool {
+        (self.mask >> (c % self.period)) & 1 == 1
+    }
+}
+
+/// Draws a segment, clipped to the canvas (and to the circle unless `circle` is false).
+fn line(d: &mut Dots, g: &Geom, a: (f64, f64), b: (f64, f64), pat: Pat, ctr: &mut u32, circle: bool) {
+    let (x0, y0) = a;
+    let (dx, dy) = (b.0 - x0, b.1 - y0);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, x0), (dx, g.pw - 1e-6 - x0), (-dy, y0), (dy, g.ph - 1e-6 - y0)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    let (ax, ay, bx, by) = (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy);
+    let steps = (bx - ax).abs().max((by - ay).abs()).ceil().max(1.0) as u32;
+    let clip = circle && !g.open;
+    for i in 0..=steps {
+        *ctr = ctr.wrapping_add(1);
+        if !pat.on(*ctr) {
+            continue;
+        }
+        let t = i as f64 / steps as f64;
+        let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t);
+        if clip && g.rnorm(x, y) > 1.0 {
+            continue;
+        }
+        d.set(x, y);
+    }
+}
+
+fn raster(d: &mut Dots, g: &Geom, proj: &Projection, layer: &crate::mapdata::Layer, bbox: &GeoBox, pat: Pat, max_zoom10: u8) {
+    let max_seg = (g.pw + g.ph) * 1.5;
+    for ch in &layer.chunks {
+        if ch.min_zoom > max_zoom10 || !bbox.intersects(ch.min_lat as f64, ch.max_lat as f64, ch.min_lon as f64, ch.max_lon as f64) {
+            continue;
+        }
+        let mut prev: Option<(f64, f64)> = None;
+        let mut ctr = 0u32;
+        for p in layer.points(ch) {
+            let cur = proj.forward(p[0] as f64, p[1] as f64).map(|(e, n)| g.px(e, n));
+            if let (Some(a), Some(b)) = (prev, cur)
+                && (b.0 - a.0).abs() + (b.1 - a.1).abs() < max_seg
+            {
+                line(d, g, a, b, pat, &mut ctr, true);
+            }
+            prev = cur;
+        }
+    }
+}
+
+fn ellipse(d: &mut Dots, g: &Geom, r_nm: f64, pat: Pat, density: f64, clip: bool) {
+    let (rx, ry) = (r_nm * g.sx(), r_nm * g.sy());
+    let n = (TAU * rx.max(ry) * density).ceil().max(12.0) as u32;
+    for i in 0..n {
+        if !pat.on(i) {
+            continue;
+        }
+        let t = i as f64 / n as f64 * TAU;
+        let (x, y) = (g.cx + rx * t.sin(), g.cy - ry * t.cos());
+        if clip && !g.open && g.rnorm(x, y) > 1.0 + 1e-6 {
+            continue;
+        }
+        d.set(x, y);
+    }
+}
+
+/// The web-map zoom level showing about as much ground per pixel as one dot on the scope.
+pub fn map_zoom(nm_per_dot: f64) -> f64 {
+    (156_543.0 / (nm_per_dot * 1852.0)).log2()
+}
+
+/// A round number of miles that gives three to five rings.
+pub fn ring_step(range: f64) -> f64 {
+    let raw = range / 4.0;
+    let mag = 10f64.powf(raw.log10().floor());
+    let n = raw / mag;
+    let nice = if n < 1.5 {
+        1.0
+    } else if n < 2.25 {
+        2.0
+    } else if n < 3.5 {
+        2.5
+    } else if n < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * mag
+}
+
+/// Velocity leaders show where a target will be in this many minutes.
+pub fn vector_minutes(range: f64) -> f64 {
+    match range {
+        r if r <= 15.0 => 1.0,
+        r if r <= 60.0 => 2.0,
+        r if r <= 200.0 => 5.0,
+        r if r <= 800.0 => 10.0,
+        _ => 20.0,
+    }
+}
+
+pub fn fmt_nm(v: f64) -> String {
+    if v < 10.0 && v.fract().abs() > 1e-9 { format!("{v:.1}") } else { format!("{v:.0}") }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
+    geom: [u64; 6],
+    center: [u64; 2],
+    layers: u16,
+}
+
+#[derive(Default)]
+pub struct ScopeCache {
+    key: Option<Key>,
+    coast: Dots,
+    border: Dots,
+    state: Dots,
+    ring: Dots,
+    bezel: Dots,
+    trail: Dots,
+    vector: Dots,
+    beam: Dots,
+    cell_ang: Vec<f32>,
+    cell_r: Vec<f32>,
+    cell_key: Option<[u64; 4]>,
+    pub geom: Option<Geom>,
+    /// Screen cells of the blips drawn last frame, for mouse picking.
+    pub hits: Vec<(u16, u16, String)>,
+    pub vector_min: f64,
+    pub detailed: bool,
+}
+
+impl ScopeCache {
+    fn ensure_static(&mut self, g: &Geom, proj: &Projection, app: &App) {
+        let l = &app.cfg.layers;
+        let bits = [l.coast, l.borders, l.states, l.rings].iter().enumerate().fold(0u16, |acc, (i, on)| acc | ((*on as u16) << i));
+        let key = Key {
+            geom: [g.w as u64, g.h as u64, g.aspect.to_bits(), g.range_nm.to_bits(), g.open as u64, 0],
+            center: [proj.center.lat.to_bits(), proj.center.lon.to_bits()],
+            layers: bits,
+        };
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        let (w, h) = (g.w as usize, g.h as usize);
+        for d in [&mut self.coast, &mut self.border, &mut self.state, &mut self.ring, &mut self.bezel] {
+            d.reset(w, h);
+        }
+        self.detailed = g.nm_per_px() < 1.1;
+        let bbox = GeoBox::around(proj.center, g.reach_nm() * 1.05 + 1.0);
+        let m = &app.map;
+        // Finer boundaries (English counties, small lakes) only show once zoomed in far enough.
+        let z = map_zoom(g.nm_per_px());
+        let zoom10 = |extra: f64| ((z + extra) * 10.0).clamp(0.0, 255.0) as u8;
+        if l.coast {
+            raster(&mut self.coast, g, proj, m.layer(Kind::Coast, self.detailed), &bbox, SOLID, zoom10(3.0));
+            raster(&mut self.coast, g, proj, m.layer(Kind::Lake, self.detailed), &bbox, SOLID, zoom10(1.0));
+        }
+        if l.borders {
+            raster(&mut self.border, g, proj, m.layer(Kind::Border, self.detailed), &bbox, SOLID, zoom10(3.0));
+        }
+        if l.states {
+            raster(&mut self.state, g, proj, m.layer(Kind::State, self.detailed), &bbox, DASHED, zoom10(0.5));
+        }
+        // The bezel and its bearing scale are always there; the rest of the graticule is optional.
+        ellipse(&mut self.bezel, g, g.range_nm, SOLID, 1.6, false);
+        for deg in (0..360).step_by(5) {
+            let len = if deg % 30 == 0 {
+                0.05
+            } else if deg % 10 == 0 {
+                0.028
+            } else {
+                0.012
+            };
+            let (s, c) = (deg as f64).to_radians().sin_cos();
+            let outer = (g.cx + g.rx * s, g.cy - g.ry * c);
+            let inner = (g.cx + g.rx * (1.0 - len) * s, g.cy - g.ry * (1.0 - len) * c);
+            line(&mut self.bezel, g, outer, inner, SOLID, &mut 0, false);
+        }
+        if l.rings {
+            let step = ring_step(g.range_nm);
+            let limit = g.reach_nm();
+            let mut r = step;
+            while r < limit - 1e-6 && r / step < 60.0 {
+                if (r - g.range_nm).abs() > 1e-6 {
+                    ellipse(&mut self.ring, g, r, DOTTED, 1.0, true);
+                }
+                r += step;
+            }
+            let reach_px = if g.open { g.pw.max(g.ph) * 2.0 } else { 1.0 };
+            for deg in [0.0f64, 90.0, 180.0, 270.0] {
+                let (s, c) = deg.to_radians().sin_cos();
+                let a = (g.cx + g.rx * 0.04 * s, g.cy - g.ry * 0.04 * c);
+                let f = if g.open { reach_px / g.rx.min(g.ry) } else { 0.97 };
+                let b = (g.cx + g.rx * f * s, g.cy - g.ry * f * c);
+                line(&mut self.ring, g, a, b, SPARSE, &mut 0, true);
+            }
+        }
+    }
+
+    fn ensure_cells(&mut self, g: &Geom) {
+        let key = [g.w as u64, g.h as u64, g.aspect.to_bits(), g.ry.to_bits()];
+        if self.cell_key == Some(key) {
+            return;
+        }
+        self.cell_key = Some(key);
+        let n = g.w as usize * g.h as usize;
+        self.cell_ang.clear();
+        self.cell_r.clear();
+        self.cell_ang.reserve(n);
+        self.cell_r.reserve(n);
+        for row in 0..g.h {
+            for col in 0..g.w {
+                let dx = (col as f64 * 2.0 + 1.0 - g.cx) * g.aspect;
+                let dy = row as f64 * 4.0 + 2.0 - g.cy;
+                self.cell_ang.push(geo::norm_deg(dx.atan2(-dy).to_degrees()) as f32);
+                self.cell_r.push((dx.hypot(dy) / g.ry) as f32);
+            }
+        }
+    }
+}
+
+/// How lit a cell is by the passing beam: 1 under it, fading behind it.
+#[inline]
+fn glow_at(sweep: f32, ang: f32, r: f32, open: bool) -> f32 {
+    if r > 1.0 && !open {
+        return 0.0;
+    }
+    let d = (sweep - ang).rem_euclid(360.0);
+    if d > 200.0 {
+        return 0.0;
+    }
+    let g = (-d / GLOW_TAU).exp();
+    let g = if r > 1.0 { g * (1.0 - (r - 1.0) * 2.0).max(0.0) } else { g };
+    // A few discrete levels: a cell only needs redrawing when it crosses one, which keeps the
+    // terminal traffic (and CPU) low while the beam turns.
+    (g * GLOW_LEVELS).floor() / GLOW_LEVELS
+}
+
+fn blip_color(p: &Palette, b: f32) -> Rgb {
+    if b > 0.72 { p.blip.mix(p.blip_hot, (b - 0.72) / 0.28) } else { p.blip_cold.mix(p.blip, ((b - 0.3) / 0.42).max(0.0)) }
+}
+
+/// Cells already holding text this frame.
+struct Occ {
+    w: i32,
+    h: i32,
+    used: Vec<bool>,
+}
+
+impl Occ {
+    fn new(w: u16, h: u16) -> Occ {
+        Occ { w: w as i32, h: h as i32, used: vec![false; w as usize * h as usize] }
+    }
+    fn free(&self, x: i32, y: i32, len: i32) -> bool {
+        if y < 0 || y >= self.h || x < 0 || x + len > self.w {
+            return false;
+        }
+        (x..x + len).all(|cx| !self.used[(y * self.w + cx) as usize])
+    }
+    fn mark(&mut self, x: i32, y: i32, len: i32) {
+        if y < 0 || y >= self.h {
+            return;
+        }
+        for cx in x.max(0)..(x + len).min(self.w) {
+            self.used[(y * self.w + cx) as usize] = true;
+        }
+    }
+}
+
+/// Writes text into the scope, keeping each cell's background (so the glow shows through).
+fn put(buf: &mut Buffer, area: Rect, x: i32, y: i32, s: &str, fg: Rgb, bold: bool) {
+    if y < 0 || y >= area.height as i32 {
+        return;
+    }
+    for (i, ch) in s.chars().enumerate() {
+        let cx = x + i as i32;
+        if cx < 0 || cx >= area.width as i32 {
+            continue;
+        }
+        if let Some(c) = buf.cell_mut((area.x + cx as u16, area.y + y as u16)) {
+            c.set_char(ch).set_fg(fg.color());
+            if bold {
+                c.modifier.insert(Modifier::BOLD);
+            }
+        }
+    }
+}
+
+fn put_bg(buf: &mut Buffer, area: Rect, x: i32, y: i32, s: &str, fg: Rgb, bg: Rgb) {
+    if y < 0 || y >= area.height as i32 {
+        return;
+    }
+    for (i, ch) in s.chars().enumerate() {
+        let cx = x + i as i32;
+        if cx >= 0
+            && cx < area.width as i32
+            && let Some(c) = buf.cell_mut((area.x + cx as u16, area.y + y as u16))
+        {
+            c.set_char(ch).set_fg(fg.color()).set_bg(bg.color());
+            c.modifier.insert(Modifier::BOLD);
+        }
+    }
+}
+
+struct Blip {
+    hex: String,
+    x: f64,
+    y: f64,
+    col: i32,
+    row: i32,
+    bright: f32,
+    selected: bool,
+    stale: bool,
+    emergency: bool,
+    sym: char,
+    line1: String,
+    line2: String,
+}
+
+fn alt_short(alt: Option<i32>, ground: bool) -> String {
+    if ground {
+        return "GND".into();
+    }
+    match alt {
+        Some(a) => format!("{:03}", (a.max(0) + 50) / 100),
+        None => "---".into(),
+    }
+}
+
+fn trend(vrate: Option<i32>) -> char {
+    match vrate {
+        Some(v) if v > 400 => '↑',
+        Some(v) if v < -400 => '↓',
+        _ => ' ',
+    }
+}
+
+pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now: f64) {
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let pal = &app.palette;
+    let g = Geom::new(area.width, area.height, app.dot_aspect, app.range_shown, app.cfg.open_scope);
+    let proj = Projection::new(app.center);
+    cache.ensure_static(&g, &proj, app);
+    cache.ensure_cells(&g);
+    cache.geom = Some(g);
+    cache.vector_min = vector_minutes(g.range_nm);
+    let (w, h) = (g.w as usize, g.h as usize);
+    cache.trail.reset(w, h);
+    cache.vector.reset(w, h);
+    cache.beam.reset(w, h);
+
+    let l = &app.cfg.layers;
+    let sweeping = app.cfg.sweep;
+    let period = app.cfg.sweep_seconds;
+    let sel = app.selected.as_deref();
+
+    // Targets, with their history dots and velocity leaders.
+    let mut blips: Vec<Blip> = Vec::new();
+    for v in &app.visible {
+        let Some(t) = app.tracks.get(&v.hex) else { continue };
+        let (pos, bright) = if sweeping {
+            match t.painted {
+                Some(p) => (p.pos, ((-(now - p.t) / (period * 0.9)).exp() as f32).max(0.3)),
+                None => continue,
+            }
+        } else {
+            (v.pos, 0.82)
+        };
+        let Some((e, n)) = proj.forward(pos.lat, pos.lon) else { continue };
+        let (x, y) = g.px(e, n);
+        if !g.visible(x, y) {
+            continue;
+        }
+        if l.trails {
+            let mut last = (x, y);
+            let mut dots = 0;
+            for hp in t.hist.iter().rev() {
+                if let Some((he, hn)) = proj.forward(hp.pos.lat, hp.pos.lon) {
+                    let (hx, hy) = g.px(he, hn);
+                    if ((hx - last.0) * g.aspect).hypot(hy - last.1) >= 3.0 && g.visible(hx, hy) {
+                        cache.trail.set(hx, hy);
+                        last = (hx, hy);
+                        dots += 1;
+                        if dots >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if l.vectors
+            && let (Some(gs), Some(trk)) = (t.c.gs, t.c.track)
+            && gs > 30.0
+            && !t.on_ground()
+            && !t.is_stale(now)
+        {
+            let end = geo::destination(pos, trk, gs * cache.vector_min / 60.0);
+            if let Some((ve, vn)) = proj.forward(end.lat, end.lon) {
+                line(&mut cache.vector, &g, (x, y), g.px(ve, vn), SOLID, &mut 0, true);
+            }
+        }
+        let ident = t.c.ident();
+        let ident: String = ident.chars().take(8).collect();
+        let (line1, line2) = match app.labels {
+            LabelMode::Full => (format!("{ident} {}", t.type_label()), format!("{}{}{:>4}", alt_short(t.alt_ft(), t.on_ground()), trend(t.c.vrate), t.c.gs.map(|s| format!("{s:.0}")).unwrap_or_default())),
+            LabelMode::Brief => (ident, String::new()),
+            LabelMode::Off => (String::new(), String::new()),
+        };
+        blips.push(Blip {
+            hex: v.hex.clone(),
+            x,
+            y,
+            col: (x / 2.0) as i32,
+            row: (y / 4.0) as i32,
+            bright,
+            selected: sel == Some(v.hex.as_str()),
+            stale: t.is_stale(now),
+            emergency: t.emergency().is_some(),
+            sym: t.info.role.symbol(),
+            line1,
+            line2,
+        });
+    }
+
+    // The beam.
+    if sweeping {
+        let (s, c) = app.sweep_angle.to_radians().sin_cos();
+        let f = if g.open { g.pw.max(g.ph) * 2.0 / g.ry } else { 1.0 };
+        let a = (g.cx + g.rx * 0.02 * s, g.cy - g.ry * 0.02 * c);
+        let b = (g.cx + g.rx * f * s, g.cy - g.ry * f * c);
+        line(&mut cache.beam, &g, a, b, SOLID, &mut 0, true);
+    }
+
+    // Compose the dot layers into cells.
+    let sweep = app.sweep_angle as f32;
+    for row in 0..g.h {
+        for col in 0..g.w {
+            let i = row as usize * w + col as usize;
+            let (beam, vecb, trail) = (cache.beam.bits[i], cache.vector.bits[i], cache.trail.bits[i]);
+            let (border, coast, state) = (cache.border.bits[i], cache.coast.bits[i], cache.state.bits[i]);
+            let (bezel, ring) = (cache.bezel.bits[i], cache.ring.bits[i]);
+            let bits = beam | vecb | trail | border | coast | state | bezel | ring;
+            let glow = if sweeping { glow_at(sweep, cache.cell_ang[i], cache.cell_r[i], g.open) } else { 0.0 };
+            let base = if beam != 0 {
+                pal.beam
+            } else if vecb != 0 {
+                pal.vector
+            } else if trail != 0 {
+                pal.trail
+            } else if border != 0 {
+                pal.border
+            } else if coast != 0 {
+                pal.coast
+            } else if bezel != 0 {
+                pal.bezel
+            } else if state != 0 {
+                pal.state
+            } else {
+                pal.ring
+            };
+            let fg = if beam != 0 { pal.beam } else { base.mix(pal.beam, glow * 0.75) };
+            let bg = if glow > 0.04 { pal.bg.mix(pal.glow, glow * 0.5).color() } else { Color::Reset };
+            if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
+                cell.set_char(if bits == 0 { ' ' } else { char::from_u32(0x2800 + bits as u32).unwrap_or(' ') });
+                cell.set_fg(fg.color()).set_bg(bg);
+            }
+        }
+    }
+
+    let mut occ = Occ::new(area.width, area.height);
+    let (wi, hi) = (area.width as i32, area.height as i32);
+
+    // Bearing numbers round the bezel.
+    for deg in (0..360).step_by(30) {
+        let (s, c) = (deg as f64).to_radians().sin_cos();
+        let ax = g.cx + (g.rx + 6.0) * s;
+        let ay = g.cy - (g.ry + 3.5) * c;
+        let (col, row) = ((ax / 2.0).floor() as i32 - 1, (ay / 4.0).floor() as i32);
+        let text = format!("{deg:03}");
+        if occ.free(col, row, 3) {
+            let color = if deg % 90 == 0 { pal.text } else { pal.bezel };
+            put(buf, area, col, row, &text, color, deg % 90 == 0);
+            occ.mark(col, row, 3);
+        }
+    }
+
+    // Corner readouts, kept off the round scope.
+    let clear_of_circle = |x: i32, y: i32, len: i32| -> bool {
+        g.open || (x..x + len).all(|cx| g.rnorm(cx as f64 * 2.0 + 1.0, y as f64 * 4.0 + 2.0) > 1.04)
+    };
+    let readout = |buf: &mut Buffer, occ: &mut Occ, lines: &[(String, Rgb)], right: bool, bottom: bool| {
+        for (i, (text, color)) in lines.iter().enumerate() {
+            let len = text.chars().count() as i32;
+            let y = if bottom { hi - lines.len() as i32 + i as i32 } else { i as i32 };
+            let x = if right { wi - len - 1 } else { 1 };
+            if len > 0 && occ.free(x, y, len) && clear_of_circle(x, y, len) {
+                put(buf, area, x, y, text, *color, false);
+                occ.mark(x, y, len);
+            }
+        }
+    };
+    let step = ring_step(g.range_nm);
+    let mut tl = vec![
+        (format!("RANGE {:>6} NM", fmt_nm(app.range)), pal.text_hi),
+        (format!("RINGS {:>6} NM", fmt_nm(step)), pal.text_dim),
+    ];
+    if l.vectors {
+        tl.push((format!("VECTR {:>6}", format!("{:.0} MIN", cache.vector_min)), pal.text_dim));
+    }
+    tl.push((format!("MAP   {:>6}", if cache.detailed { "1:10M" } else { "1:50M" }), pal.text_dim));
+    readout(buf, &mut occ, &tl, false, false);
+    let shown = app.visible.len();
+    let mut tr = vec![(format!("{shown} MIL TRACKS"), pal.text_hi), (format!("{} WORLDWIDE", app.global_count), pal.text_dim)];
+    if let Some(f) = &app.filter {
+        tr.push((format!("FILTER {}", f.to_uppercase()), pal.warn));
+    }
+    if app.follow {
+        tr.push(("FOLLOWING".into(), pal.warn));
+    }
+    readout(buf, &mut occ, &tr, true, false);
+    let mut bl = vec![];
+    let offset = geo::range_bearing(app.home, app.center);
+    if app.cfg.mask_position {
+        bl.push(("POSITION MASKED".to_string(), pal.text_dim));
+    } else {
+        bl.push((format!("CTR {}", geo::fmt_dm(app.center)), pal.text_dim));
+        if let Some(m) = crate::mgrs::to_mgrs(app.center.lat, app.center.lon) {
+            bl.push((format!("    {m}"), pal.text_dim));
+        }
+    }
+    if offset.0 > 0.05 {
+        bl.push((format!("OFFSET {:03.0}° {} NM FROM AO", offset.1, fmt_nm((offset.0 * 10.0).round() / 10.0)), pal.warn));
+    }
+    readout(buf, &mut occ, &bl, false, true);
+    let br = vec![
+        (if sweeping { format!("SWEEP {:.1} S  {:.0} RPM", period, 60.0 / period) } else { "SWEEP OFF".into() }, pal.text_dim),
+        (format!("{} {}", app.theme_label(), if app.cfg.open_scope { "OPEN" } else { "PPI" }), pal.text_dim),
+    ];
+    readout(buf, &mut occ, &br, true, true);
+
+    // Range numbers along the 135° radial.
+    if l.rings {
+        let (s, c) = 135f64.to_radians().sin_cos();
+        let mut r = step;
+        while r < g.range_nm - 1e-6 {
+            let (x, y) = (g.cx + r * g.sx() * s, g.cy - r * g.sy() * c);
+            let text = fmt_nm(r);
+            let (col, row) = ((x / 2.0) as i32 + 1, (y / 4.0) as i32);
+            let len = text.chars().count() as i32;
+            if occ.free(col, row, len) {
+                put(buf, area, col, row, &text, pal.ring.mix(pal.text, 0.35), false);
+                occ.mark(col, row, len);
+            }
+            r += step;
+        }
+    }
+
+    // Home, and the view centre when panned away from it.
+    if let Some((e, n)) = proj.forward(app.home.lat, app.home.lon) {
+        let (x, y) = g.px(e, n);
+        if g.visible(x, y) {
+            let (col, row) = ((x / 2.0) as i32, (y / 4.0) as i32);
+            put(buf, area, col, row, "⌂", pal.text_hi, true);
+            occ.mark(col, row, 1);
+        }
+    }
+    if offset.0 > 0.05 {
+        let (col, row) = ((g.cx / 2.0) as i32, (g.cy / 4.0) as i32);
+        if occ.free(col, row, 1) {
+            put(buf, area, col, row, "+", pal.bezel, false);
+        }
+    }
+
+    // Blips first (they win every cell), the selected one bracketed.
+    cache.hits.clear();
+    blips.sort_by(|a, b| a.bright.total_cmp(&b.bright));
+    let blink = (now * 2.0).floor() as i64 % 2 == 0;
+    for b in &blips {
+        let color = if b.emergency {
+            if blink { pal.alert } else { pal.blip_hot }
+        } else if b.stale {
+            pal.blip_cold.mix(pal.bg, 0.25)
+        } else {
+            blip_color(pal, b.bright)
+        };
+        put(buf, area, b.col, b.row, &b.sym.to_string(), color, b.bright > 0.6 || b.selected);
+        occ.mark(b.col, b.row, 1);
+        if b.selected {
+            let c = if blink { pal.text_hi } else { pal.accent };
+            put(buf, area, b.col - 1, b.row, "[", c, true);
+            put(buf, area, b.col + 1, b.row, "]", c, true);
+            occ.mark(b.col - 1, b.row, 3);
+        }
+        cache.hits.push((area.x + b.col.clamp(0, wi - 1) as u16, area.y + b.row.clamp(0, hi - 1) as u16, b.hex.clone()));
+    }
+
+    // Data tags: selected first, then nearest the centre.
+    let mut order: Vec<&Blip> = blips.iter().filter(|b| !b.line1.is_empty()).collect();
+    order.sort_by(|a, b| {
+        b.selected.cmp(&a.selected).then(b.emergency.cmp(&a.emergency)).then_with(|| {
+            let da = (a.x - g.cx).hypot(a.y - g.cy);
+            let db = (b.x - g.cx).hypot(b.y - g.cy);
+            da.total_cmp(&db)
+        })
+    });
+    for b in order {
+        let l1 = b.line1.chars().count() as i32;
+        let l2 = b.line2.chars().count() as i32;
+        let wb = l1.max(l2);
+        let two = l2 > 0;
+        let pad = if b.selected { 2 } else { 1 };
+        let spots: [(i32, i32); 6] = [
+            (b.col + pad + 1, b.row - two as i32),
+            (b.col + pad + 1, b.row),
+            (b.col - pad - wb, b.row - two as i32),
+            (b.col - pad - wb, b.row),
+            (b.col - wb / 2, b.row - 1 - two as i32),
+            (b.col - wb / 2, b.row + 1),
+        ];
+        let fits = |occ: &Occ, (x, y): (i32, i32)| occ.free(x, y, l1 + 1) && (!two || occ.free(x, y + 1, l2 + 1));
+        let spot = spots.iter().copied().find(|s| fits(&occ, *s));
+        let Some((x, y)) = spot else { continue };
+        let tag = if b.emergency {
+            pal.alert
+        } else if b.selected {
+            pal.text_hi
+        } else {
+            pal.label.mix(pal.bg, (0.75 - b.bright).max(0.0) * 0.6)
+        };
+        put(buf, area, x, y, &b.line1, tag, b.selected);
+        occ.mark(x, y, l1 + 1);
+        if two {
+            put(buf, area, x, y + 1, &b.line2, if b.selected { pal.text } else { pal.text_dim }, false);
+            occ.mark(x, y + 1, l2 + 1);
+        }
+    }
+
+    // Airfields and cities, in whatever room is left.
+    let npp = g.nm_per_px();
+    let city_rank = match npp {
+        v if v > 12.0 => 1,
+        v if v > 6.0 => 2,
+        v if v > 3.0 => 3,
+        v if v > 1.5 => 4,
+        v if v > 0.7 => 6,
+        v if v > 0.3 => 7,
+        _ => 10,
+    };
+    let bbox = GeoBox::around(app.center, g.reach_nm());
+    let mut placed = 0;
+    for p in &app.map.places {
+        if placed > 70 {
+            break;
+        }
+        let base = matches!(p.kind, PlaceKind::Airbase | PlaceKind::Heliport);
+        let wanted = if base {
+            l.bases
+                && match p.rank {
+                    0 | 1 => npp < 2.2,
+                    2 => npp < 0.9,
+                    _ => npp < 0.35,
+                }
+        } else {
+            l.cities && (p.rank as i32) <= city_rank
+        };
+        if !wanted || !bbox.intersects(p.lat, p.lat, p.lon, p.lon) {
+            continue;
+        }
+        let Some((e, n)) = proj.forward(p.lat, p.lon) else { continue };
+        let (x, y) = g.px(e, n);
+        if !g.visible(x, y) {
+            continue;
+        }
+        let (col, row) = ((x / 2.0) as i32, (y / 4.0) as i32);
+        if !occ.free(col, row, 1) {
+            continue;
+        }
+        let long = p.name.to_uppercase().chars().take(22).collect::<String>();
+        let name = if base && !p.ident.is_empty() && !p.ident.contains('-') && !occ.free(col + 1, row, long.chars().count() as i32 + 1) && !occ.free(col - long.chars().count() as i32 - 1, row, long.chars().count() as i32 + 1) {
+            p.ident.clone()
+        } else {
+            long
+        };
+        let len = name.chars().count() as i32;
+        let (sym, color) = if base { ("⊕", pal.base) } else if p.kind == PlaceKind::Capital { ("◦", pal.city) } else { ("·", pal.city) };
+        let label_at = if occ.free(col + 1, row, len + 1) {
+            Some(col + 2)
+        } else if occ.free(col - len - 1, row, len + 1) {
+            Some(col - len - 1)
+        } else {
+            None
+        };
+        match label_at {
+            Some(lx) => {
+                put(buf, area, col, row, sym, color, false);
+                put(buf, area, lx, row, &name, color.mix(pal.bg, 0.12), false);
+                occ.mark(col, row, 1);
+                occ.mark(lx - 1, row, len + 2);
+                placed += 1;
+            }
+            None if base => {
+                put(buf, area, col, row, sym, color, false);
+                occ.mark(col, row, 1);
+            }
+            None => {}
+        }
+    }
+
+    if blips.is_empty() && app.snapshots > 0 {
+        let text = if app.filter.is_some() { "NO TRACKS MATCH THE FILTER" } else { "NO MILITARY CONTACTS IN RANGE" };
+        let len = text.chars().count() as i32;
+        let (x, y) = ((wi - len) / 2, (g.cy / 4.0) as i32 + (hi / 6).max(2));
+        if occ.free(x, y, len) {
+            put(buf, area, x, y, text, pal.text_dim, false);
+        }
+    } else if app.snapshots == 0 && !app.demo {
+        let dots = ".".repeat(((now * 2.0) as usize) % 4);
+        let text = format!("ACQUIRING FEED{dots:<3}");
+        let len = text.chars().count() as i32;
+        put(buf, area, (wi - len) / 2, (g.cy / 4.0) as i32 + 2, &text, pal.text, true);
+    }
+
+    if let Some(bn) = &app.banner {
+        let text = format!(" {} ", bn.text);
+        let len = text.chars().count() as i32;
+        let x = ((wi - len) / 2).max(0);
+        let (fg, bg) = match bn.kind {
+            crate::app::EvKind::Emergency => (pal.bg, if blink { pal.alert } else { pal.warn }),
+            crate::app::EvKind::Close | crate::app::EvKind::New => (pal.bg, pal.warn),
+            _ => (pal.bg, pal.accent),
+        };
+        put_bg(buf, area, x, 1.min(hi - 1), &text, fg, bg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_steps_are_round() {
+        assert_eq!(ring_step(100.0), 25.0);
+        assert_eq!(ring_step(250.0), 50.0);
+        assert_eq!(ring_step(150.0), 50.0);
+        assert_eq!(ring_step(40.0), 10.0);
+        assert_eq!(ring_step(5.0), 1.0);
+        assert_eq!(ring_step(2.0), 0.5);
+        assert_eq!(ring_step(5000.0), 1000.0);
+    }
+
+    #[test]
+    fn geometry_is_round_on_screen() {
+        // A 9x20 px cell font: dots are 4.5 x 5 px.
+        let g = Geom::new(120, 40, 0.9, 100.0, false);
+        assert!((g.rx * 0.9 - g.ry).abs() < 1e-9, "same physical radius both ways");
+        assert!(g.ry <= g.ph / 2.0 && g.rx <= g.pw / 2.0);
+        let (x, y) = g.px(100.0, 0.0);
+        assert!((g.rnorm(x, y) - 1.0).abs() < 1e-9);
+        assert!(!g.visible(g.px(0.0, 101.0).0, g.px(0.0, 101.0).1));
+        assert!(g.visible(g.cx, g.cy));
+    }
+
+    #[test]
+    fn dots_map_to_braille_bits() {
+        let mut d = Dots::default();
+        d.reset(2, 1);
+        d.set(0.0, 0.0);
+        d.set(1.5, 3.9);
+        d.set(2.0, 0.0);
+        d.set(-1.0, 0.0);
+        d.set(4.0, 0.0);
+        assert_eq!(d.bits, vec![0x01 | 0x80, 0x01]);
+    }
+
+    #[test]
+    fn clipped_lines_stay_on_the_canvas() {
+        let g = Geom::new(20, 10, 1.0, 10.0, true);
+        let mut d = Dots::default();
+        d.reset(20, 10);
+        line(&mut d, &g, (-100.0, -100.0), (500.0, 500.0), SOLID, &mut 0, false);
+        assert!(d.bits.iter().any(|&b| b != 0));
+        let mut e = Dots::default();
+        e.reset(20, 10);
+        line(&mut e, &g, (-100.0, -5.0), (-1.0, -50.0), SOLID, &mut 0, false);
+        assert!(e.bits.iter().all(|&b| b == 0), "entirely off canvas");
+    }
+
+    #[test]
+    fn glow_trails_the_beam() {
+        assert!((glow_at(90.0, 90.0, 0.5, false) - 1.0).abs() < 1e-6);
+        assert!(glow_at(90.0, 89.0, 0.5, false) < 1.0, "quantised");
+        assert!(glow_at(90.0, 60.0, 0.5, false) > glow_at(90.0, 30.0, 0.5, false));
+        assert_eq!(glow_at(90.0, 120.0, 0.5, false), 0.0, "nothing ahead of the beam");
+        assert_eq!(glow_at(90.0, 90.0, 1.2, false), 0.0, "nothing outside a round scope");
+    }
+
+    #[test]
+    fn map_zoom_matches_web_map_scales() {
+        // About a nautical mile per dot is web-map zoom 6.4.
+        assert!((map_zoom(1.0) - 6.4).abs() < 0.05);
+        assert!(map_zoom(0.25) > map_zoom(1.0));
+    }
+
+    #[test]
+    fn vector_length_follows_the_range() {
+        assert_eq!(vector_minutes(10.0), 1.0);
+        assert_eq!(vector_minutes(100.0), 5.0);
+        assert_eq!(vector_minutes(3000.0), 20.0);
+    }
+}

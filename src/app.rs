@@ -1,0 +1,993 @@
+//! Everything the scope knows and does between frames: tracks, view, sweep, alerts, input.
+
+use crate::config::{Config, Home};
+use crate::feed::{FeedStatus, Snapshot};
+use crate::geo::{self, LatLon, Projection};
+use crate::geocode::Place;
+use crate::mapdata::MapData;
+use crate::scope::ScopeCache;
+use crate::theme::{self, OmarchyWatch, Palette};
+use crate::tracks::{Change, Paint, Tracks};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::collections::VecDeque;
+use std::sync::mpsc::Sender;
+
+pub const RANGES: [f64; 24] = [
+    2.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 75.0, 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0,
+    3000.0, 5000.0,
+];
+
+pub enum Msg {
+    Snapshot(Snapshot),
+    Geocoded(Result<Place, String>),
+    Update(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LabelMode {
+    Full,
+    Brief,
+    Off,
+}
+
+impl LabelMode {
+    fn parse(s: &str) -> LabelMode {
+        match s {
+            "brief" => LabelMode::Brief,
+            "off" => LabelMode::Off,
+            _ => LabelMode::Full,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            LabelMode::Full => "full",
+            LabelMode::Brief => "brief",
+            LabelMode::Off => "off",
+        }
+    }
+    fn next(self) -> LabelMode {
+        match self {
+            LabelMode::Full => LabelMode::Brief,
+            LabelMode::Brief => LabelMode::Off,
+            LabelMode::Off => LabelMode::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EvKind {
+    New,
+    Lost,
+    Close,
+    Emergency,
+    Info,
+    Warn,
+}
+
+impl EvKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            EvKind::New => "NEW ",
+            EvKind::Lost => "LOST",
+            EvKind::Close => "NEAR",
+            EvKind::Emergency => "EMRG",
+            EvKind::Info => "INFO",
+            EvKind::Warn => "WARN",
+        }
+    }
+}
+
+pub struct LogLine {
+    pub t: f64,
+    pub kind: EvKind,
+    pub text: String,
+}
+
+pub struct Banner {
+    pub text: String,
+    pub kind: EvKind,
+    pub until: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputKind {
+    Goto,
+    Filter,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    None,
+    Help,
+    Layers,
+    Input { kind: InputKind, text: String, error: Option<String> },
+    Intro { start: f64 },
+}
+
+/// A track inside the scope this frame.
+#[derive(Clone, Debug)]
+pub struct Vis {
+    pub hex: String,
+    /// Estimated position now.
+    pub pos: LatLon,
+    /// From home.
+    pub range: f64,
+    pub bearing: f64,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub map: MapData,
+    pub home: LatLon,
+    pub home_label: String,
+    pub home_set: bool,
+    /// The user picked a new AO this run (so it's worth saving).
+    pub home_changed: bool,
+    pub center: LatLon,
+    /// Where the zoom is going; `range_shown` eases toward it.
+    pub range: f64,
+    pub range_shown: f64,
+    /// How far from the centre the scope can show (more than the range in open mode).
+    pub reach: f64,
+    pub tracks: Tracks,
+    pub visible: Vec<Vis>,
+    pub selected: Option<String>,
+    pub follow: bool,
+    pub statuses: Vec<FeedStatus>,
+    pub snapshots: u64,
+    pub last_snapshot: Option<f64>,
+    pub global_count: usize,
+    pub log: VecDeque<LogLine>,
+    pub banner: Option<Banner>,
+    pub palette: Palette,
+    pub theme_name: String,
+    pub omarchy: Option<OmarchyWatch>,
+    pub sweep_angle: f64,
+    pub labels: LabelMode,
+    pub overlay: Overlay,
+    pub filter: Option<String>,
+    pub panel: bool,
+    pub update_available: Option<String>,
+    pub demo: bool,
+    pub quit: bool,
+    pub frame: u64,
+    pub scope: ScopeCache,
+    pub dot_aspect: f64,
+    pub scope_rect: Rect,
+    pub list_hits: Vec<(u16, u16, u16, String)>,
+    drag: Option<(u16, u16, LatLon)>,
+    pub geocoding: bool,
+    pub bell_pending: bool,
+    pub focused: bool,
+    pub now: f64,
+    theme_check: f64,
+    expire_check: f64,
+    pub dirty_config: bool,
+    tx: Option<Sender<Msg>>,
+}
+
+pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
+
+impl App {
+    pub fn new(cfg: Config, map: MapData, demo: bool, now: f64, tx: Option<Sender<Msg>>) -> App {
+        let (home, label, set) = match &cfg.home {
+            Some(h) => (LatLon::new(h.lat, h.lon), h.label.clone(), true),
+            None => (CONUS, "CONUS".to_string(), false),
+        };
+        let range = cfg.range_nm;
+        let labels = LabelMode::parse(&cfg.labels);
+        let mut app = App {
+            map,
+            home,
+            home_label: label,
+            home_set: set,
+            home_changed: false,
+            center: home,
+            range,
+            range_shown: range,
+            reach: range,
+            tracks: Tracks::default(),
+            visible: vec![],
+            selected: None,
+            follow: false,
+            statuses: vec![],
+            snapshots: 0,
+            last_snapshot: None,
+            global_count: 0,
+            log: VecDeque::new(),
+            banner: None,
+            palette: theme::builtin("phosphor").expect("built-in theme"),
+            theme_name: "phosphor".into(),
+            omarchy: None,
+            sweep_angle: 0.0,
+            labels,
+            overlay: Overlay::None,
+            filter: None,
+            panel: true,
+            update_available: None,
+            demo,
+            quit: false,
+            frame: 0,
+            scope: ScopeCache::default(),
+            dot_aspect: 1.0,
+            scope_rect: Rect::default(),
+            list_hits: vec![],
+            drag: None,
+            geocoding: false,
+            bell_pending: false,
+            focused: true,
+            now,
+            theme_check: now,
+            expire_check: now,
+            dirty_config: false,
+            tx,
+            cfg,
+        };
+        let t = app.cfg.theme.clone();
+        app.apply_theme(&t);
+        if !set {
+            app.overlay = Overlay::Input { kind: InputKind::Goto, text: String::new(), error: None };
+        } else if app.cfg.intro {
+            app.overlay = Overlay::Intro { start: now };
+        }
+        if demo {
+            app.push_log(now, EvKind::Info, "DEMO: SIMULATED TRAFFIC, NOT REAL AIRCRAFT".into());
+        }
+        app
+    }
+
+    // ---- themes -------------------------------------------------------------------------------
+
+    pub fn theme_names(&self) -> Vec<String> {
+        let mut v = vec![];
+        if theme::omarchy_colors_path().is_some() {
+            v.push("omarchy".to_string());
+        }
+        v.extend(theme::BUILTIN.iter().map(|s| s.to_string()));
+        v
+    }
+
+    pub fn apply_theme(&mut self, name: &str) {
+        if (name == "auto" || name == "omarchy")
+            && let Some((p, w)) = OmarchyWatch::load()
+        {
+            self.palette = p;
+            self.omarchy = Some(w);
+            self.theme_name = "omarchy".into();
+            return;
+        }
+        let n = if theme::builtin(name).is_some() { name } else { "phosphor" };
+        self.palette = theme::builtin(n).expect("built-in theme");
+        self.omarchy = None;
+        self.theme_name = n.into();
+    }
+
+    pub fn theme_label(&self) -> String {
+        self.palette.name.to_uppercase()
+    }
+
+    fn next_theme(&mut self) {
+        let names = self.theme_names();
+        let i = names.iter().position(|n| *n == self.theme_name).map(|i| (i + 1) % names.len()).unwrap_or(0);
+        let n = names[i].clone();
+        self.apply_theme(&n);
+        self.cfg.theme = n;
+        self.dirty_config = true;
+        let shown = self.palette.name.to_uppercase();
+        self.toast(format!("THEME {shown}"));
+    }
+
+    // ---- log and alerts -----------------------------------------------------------------------
+
+    pub fn push_log(&mut self, t: f64, kind: EvKind, text: String) {
+        self.log.push_back(LogLine { t, kind, text });
+        while self.log.len() > 200 {
+            self.log.pop_front();
+        }
+    }
+
+    fn alert(&mut self, kind: EvKind, text: String) {
+        let now = self.now;
+        self.push_log(now, kind, text.clone());
+        self.banner = Some(Banner { text, kind, until: now + if kind == EvKind::Emergency { 15.0 } else { 8.0 } });
+        if self.cfg.bell {
+            self.bell_pending = true;
+        }
+    }
+
+    pub fn toast(&mut self, text: String) {
+        self.banner = Some(Banner { text, kind: EvKind::Info, until: self.now + 2.5 });
+    }
+
+    // ---- messages -----------------------------------------------------------------------------
+
+    pub fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::Snapshot(s) => self.on_snapshot(s),
+            Msg::Geocoded(r) => {
+                self.geocoding = false;
+                match r {
+                    Ok(p) => {
+                        self.set_home(p.pos, p.label.clone());
+                        self.overlay = Overlay::None;
+                        let label = if self.cfg.mask_position { "(MASKED)".to_string() } else { p.label.to_uppercase() };
+                        self.push_log(self.now, EvKind::Info, format!("AO SET {label}"));
+                    }
+                    Err(e) => {
+                        if let Overlay::Input { error, .. } = &mut self.overlay {
+                            *error = Some(e);
+                        } else {
+                            self.push_log(self.now, EvKind::Warn, e);
+                        }
+                    }
+                }
+            }
+            Msg::Update(v) => {
+                self.push_log(self.now, EvKind::Info, format!("PICKET {v} AVAILABLE: RUN picket update"));
+                self.update_available = Some(v);
+            }
+        }
+    }
+
+    pub fn set_home(&mut self, pos: LatLon, label: String) {
+        self.home = pos;
+        self.center = pos;
+        self.home_label = label.clone();
+        self.home_set = true;
+        self.home_changed = true;
+        self.follow = false;
+        self.cfg.home = Some(Home { lat: pos.lat, lon: pos.lon, label });
+        self.dirty_config = true;
+        self.quiet_close_alerts();
+    }
+
+    /// Marks traffic already inside the alert radius as announced. Returns how many there are.
+    fn quiet_close_alerts(&mut self) -> usize {
+        let (home, now, radius) = (self.home, self.now, self.cfg.alert_radius_nm);
+        let mut n = 0;
+        for t in self.tracks.map.values_mut() {
+            let inside = t.estimate(now).is_some_and(|p| geo::range_bearing(home, p).0 <= radius);
+            t.close_alerted = inside;
+            n += inside as usize;
+        }
+        n
+    }
+
+    fn on_snapshot(&mut self, s: Snapshot) {
+        let now = self.now;
+        let first = self.snapshots == 0;
+        for st in &s.statuses {
+            match self.statuses.iter_mut().find(|x| x.id == st.id) {
+                Some(have) => {
+                    if have.ok && !st.ok {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {} DOWN: {}", st.id.name().to_uppercase(), st.error.clone().unwrap_or_default()) });
+                    } else if !have.ok && st.ok {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {} BACK", st.id.name().to_uppercase()) });
+                    }
+                    *have = st.clone();
+                }
+                None => {
+                    if !st.ok {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {} DOWN: {}", st.id.name().to_uppercase(), st.error.clone().unwrap_or_default()) });
+                    }
+                    self.statuses.push(st.clone());
+                }
+            }
+        }
+        if s.statuses.iter().all(|st| !st.ok) && !s.statuses.is_empty() {
+            self.snapshots += 1;
+            return;
+        }
+        self.global_count = s.contacts.iter().filter(|c| c.pos.is_some()).count();
+        self.last_snapshot = Some(s.at);
+        self.snapshots += 1;
+        let changes = self.tracks.apply(s, now);
+        let mut fresh_here = 0;
+        for ch in changes {
+            if let Change::New(hex) = ch
+                && let Some(t) = self.tracks.map.get_mut(&hex)
+                && let Some(p) = t.estimate(now)
+            {
+                let (r, b) = geo::range_bearing(self.home, p);
+                let (from_center, _) = geo::range_bearing(self.center, p);
+                if from_center <= self.reach {
+                    fresh_here += 1;
+                    t.announced = true;
+                    if !first {
+                        let text = format!("{} {} {:03.0}°/{:.0}NM {}", t.c.ident(), t.type_label(), b, r, alt_text(t.alt_ft(), t.on_ground()));
+                        self.log.push_back(LogLine { t: now, kind: EvKind::New, text });
+                    }
+                }
+            }
+        }
+        if first {
+            let n = fresh_here;
+            self.push_log(now, EvKind::Info, format!("TRACKING {n} IN SCOPE, {} WORLDWIDE", self.global_count));
+            // Traffic already close when the scope comes up isn't news; only arrivals are.
+            let inside = self.quiet_close_alerts();
+            if inside > 0 {
+                self.push_log(now, EvKind::Info, format!("{inside} ALREADY INSIDE {} NM", crate::scope::fmt_nm(self.cfg.alert_radius_nm)));
+            }
+        }
+        while self.log.len() > 200 {
+            self.log.pop_front();
+        }
+    }
+
+    // ---- per-frame update ---------------------------------------------------------------------
+
+    pub fn update(&mut self, dt: f64, now: f64) {
+        self.now = now;
+        self.frame = self.frame.wrapping_add(1);
+        // Zoom eases in log space so every step feels the same.
+        let (a, b) = (self.range_shown.ln(), self.range.ln());
+        let k = 1.0 - (-dt * 14.0).exp();
+        let next = a + (b - a) * k;
+        self.range_shown = if (next - b).abs() < 0.002 { self.range } else { next.exp() };
+
+        if now - self.theme_check > 2.0 {
+            self.theme_check = now;
+            if self.omarchy.as_ref().is_some_and(|w| w.changed()) {
+                self.apply_theme("omarchy");
+                let n = self.palette.name.to_uppercase();
+                self.toast(format!("THEME {n}"));
+            }
+        }
+        if now - self.expire_check > 1.0 {
+            self.expire_check = now;
+            for ch in self.tracks.expire(now) {
+                if let Change::Lost(hex) = ch {
+                    if let Some(i) = self.visible.iter().position(|v| v.hex == hex) {
+                        let v = self.visible.remove(i);
+                        self.push_log(now, EvKind::Lost, format!("{} LAST {:03.0}°/{:.0}NM", hex.to_uppercase(), v.bearing, v.range));
+                    }
+                    if self.selected.as_deref() == Some(hex.as_str()) {
+                        self.selected = None;
+                        self.follow = false;
+                    }
+                }
+            }
+        }
+        if self.banner.as_ref().is_some_and(|b| now > b.until) {
+            self.banner = None;
+        }
+
+        if self.follow {
+            match self.selected.as_ref().and_then(|h| self.tracks.get(h)).and_then(|t| t.estimate(now)) {
+                Some(p) => self.center = p,
+                None => self.follow = false,
+            }
+        }
+
+        self.refresh_visible(now);
+        self.sweep(dt, now);
+        self.check_alerts();
+    }
+
+    fn passes_filter(&self, t: &crate::tracks::Track) -> bool {
+        let Some(f) = &self.filter else { return true };
+        let f = f.to_ascii_uppercase();
+        let fields = [t.c.callsign.as_deref(), t.c.reg.as_deref(), t.c.icao_type.as_deref(), t.c.desc.as_deref(), t.c.operator.as_deref(), Some(t.c.hex.as_str()), Some(t.info.role.code()), t.country];
+        fields.iter().flatten().any(|s| s.to_ascii_uppercase().contains(&f))
+    }
+
+    fn refresh_visible(&mut self, now: f64) {
+        let mut vis = Vec::with_capacity(self.tracks.map.len());
+        for (hex, t) in &self.tracks.map {
+            let Some(p) = t.estimate(now) else { continue };
+            let (from_center, _) = geo::range_bearing(self.center, p);
+            if from_center > self.reach * 1.001 || !self.passes_filter(t) {
+                continue;
+            }
+            let (range, bearing) = geo::range_bearing(self.home, p);
+            vis.push(Vis { hex: hex.clone(), pos: p, range, bearing });
+        }
+        vis.sort_by(|a, b| a.range.total_cmp(&b.range).then_with(|| a.hex.cmp(&b.hex)));
+        self.visible = vis;
+    }
+
+    fn sweep(&mut self, dt: f64, now: f64) {
+        if !self.cfg.sweep {
+            return;
+        }
+        let prev = self.sweep_angle;
+        let adv = 360.0 * dt / self.cfg.sweep_seconds;
+        self.sweep_angle = geo::norm_deg(prev + adv);
+        let mut paint = vec![];
+        for v in &self.visible {
+            let (_, brg) = geo::range_bearing(self.center, v.pos);
+            let unpainted = self.tracks.get(&v.hex).is_some_and(|t| t.painted.is_none());
+            if adv >= 360.0 || geo::norm_deg(brg - prev) <= adv || (unpainted && dt == 0.0) {
+                paint.push((v.hex.clone(), v.pos));
+            }
+        }
+        for (hex, pos) in paint {
+            if let Some(t) = self.tracks.map.get_mut(&hex) {
+                t.painted = Some(Paint { pos, t: now });
+            }
+        }
+    }
+
+    fn check_alerts(&mut self) {
+        let radius = self.cfg.alert_radius_nm;
+        let mut fire = vec![];
+        for v in &self.visible {
+            let Some(t) = self.tracks.map.get_mut(&v.hex) else { continue };
+            if let Some(e) = t.emergency() {
+                if !t.emergency_alerted {
+                    t.emergency_alerted = true;
+                    fire.push((EvKind::Emergency, format!("{} {} {e} {:03.0}°/{:.0}NM", t.c.ident(), t.type_label(), v.bearing, v.range)));
+                }
+            } else {
+                t.emergency_alerted = false;
+            }
+            if radius > 0.0 && self.home_set {
+                if v.range <= radius && !t.close_alerted && !t.is_stale(self.now) {
+                    t.close_alerted = true;
+                    let heading = match t.c.track {
+                        Some(trk) if (geo::angle_diff(trk, geo::norm_deg(v.bearing + 180.0))).abs() < 60.0 => "INBOUND",
+                        Some(_) => "NEAR",
+                        None => "NEAR",
+                    };
+                    fire.push((EvKind::Close, format!("{} {} {heading} {:03.0}°/{:.1}NM {}", t.c.ident(), t.type_label(), v.bearing, v.range, alt_text(t.alt_ft(), t.on_ground()))));
+                } else if v.range > radius * 1.25 {
+                    t.close_alerted = false;
+                }
+            }
+        }
+        for (k, text) in fire {
+            self.alert(k, text);
+        }
+    }
+
+    // ---- view ---------------------------------------------------------------------------------
+
+    pub fn zoom(&mut self, inward: bool) {
+        let cur = self.range;
+        let next = if inward { RANGES.iter().rev().find(|&&r| r < cur * 0.999).copied() } else { RANGES.iter().find(|&&r| r > cur * 1.001).copied() };
+        if let Some(r) = next {
+            self.range = r;
+            self.cfg.range_nm = r;
+            self.dirty_config = true;
+        }
+    }
+
+    fn pan(&mut self, bearing: f64, frac: f64) {
+        self.follow = false;
+        self.center = geo::destination(self.center, bearing, self.range * frac);
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        let s = self.selected.as_ref()?;
+        self.visible.iter().position(|v| &v.hex == s)
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        if self.visible.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let n = self.visible.len();
+        let i = match self.selected_index() {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.selected = Some(self.visible[i].hex.clone());
+    }
+
+    // ---- input --------------------------------------------------------------------------------
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Mouse(m) => self.on_mouse(m),
+            Event::Paste(s) => {
+                if let Overlay::Input { text, .. } = &mut self.overlay {
+                    text.push_str(s.lines().next().unwrap_or_default());
+                }
+            }
+            Event::FocusGained => self.focused = true,
+            Event::FocusLost => self.focused = false,
+            _ => {}
+        }
+    }
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+            self.quit = true;
+            return;
+        }
+        match self.overlay.clone() {
+            Overlay::Intro { .. } | Overlay::Help => {
+                self.overlay = Overlay::None;
+                return;
+            }
+            Overlay::Input { kind, text, .. } => {
+                match k.code {
+                    KeyCode::Esc => {
+                        if kind == InputKind::Goto && !self.home_set {
+                            // No AO yet: show the whole of the lower 48 instead.
+                            self.range = 1500.0;
+                            self.range_shown = 1500.0;
+                        }
+                        self.overlay = Overlay::None;
+                    }
+                    KeyCode::Enter => self.submit(kind, text.trim().to_string()),
+                    KeyCode::Backspace => {
+                        if let Overlay::Input { text, .. } = &mut self.overlay {
+                            text.pop();
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Overlay::Input { text, .. } = &mut self.overlay
+                            && text.chars().count() < 120
+                        {
+                            text.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Overlay::Layers => {
+                let l = &mut self.cfg.layers;
+                match k.code {
+                    KeyCode::Char('1') => l.coast = !l.coast,
+                    KeyCode::Char('2') => l.borders = !l.borders,
+                    KeyCode::Char('3') => l.states = !l.states,
+                    KeyCode::Char('4') => l.cities = !l.cities,
+                    KeyCode::Char('5') => l.bases = !l.bases,
+                    KeyCode::Char('6') => l.rings = !l.rings,
+                    KeyCode::Char('7') => l.trails = !l.trails,
+                    KeyCode::Char('8') => l.vectors = !l.vectors,
+                    _ => {
+                        self.overlay = Overlay::None;
+                        return;
+                    }
+                }
+                self.dirty_config = true;
+                return;
+            }
+            Overlay::None => {}
+        }
+        let fast = k.modifiers.contains(KeyModifiers::SHIFT);
+        let step = if fast { 0.4 } else { 0.15 };
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc => {
+                if self.filter.is_some() {
+                    self.filter = None;
+                } else {
+                    self.selected = None;
+                    self.follow = false;
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char(']') => self.zoom(true),
+            KeyCode::Char('-') | KeyCode::Char('_') | KeyCode::Char('[') => self.zoom(false),
+            KeyCode::Up => self.pan(0.0, step),
+            KeyCode::Down => self.pan(180.0, step),
+            KeyCode::Left => self.pan(270.0, step),
+            KeyCode::Right => self.pan(90.0, step),
+            KeyCode::Char('c') | KeyCode::Home => {
+                self.center = self.home;
+                self.follow = false;
+            }
+            KeyCode::Tab | KeyCode::Char('n') => self.cycle(true),
+            KeyCode::BackTab | KeyCode::Char('N') => self.cycle(false),
+            KeyCode::Enter => {
+                if let Some(p) = self.selected.as_ref().and_then(|h| self.tracks.get(h)).and_then(|t| t.estimate(self.now)) {
+                    self.center = p;
+                }
+            }
+            KeyCode::Char('f') => {
+                if self.selected.is_some() {
+                    self.follow = !self.follow;
+                    self.toast(if self.follow { "FOLLOWING TRACK".into() } else { "FOLLOW OFF".into() });
+                } else {
+                    self.toast("SELECT A TRACK FIRST (TAB)".into());
+                }
+            }
+            KeyCode::Char('l') => {
+                self.labels = self.labels.next();
+                self.cfg.labels = self.labels.name().into();
+                self.dirty_config = true;
+                self.toast(format!("LABELS {}", self.labels.name().to_uppercase()));
+            }
+            KeyCode::Char('m') => self.overlay = Overlay::Layers,
+            KeyCode::Char('t') => self.next_theme(),
+            KeyCode::Char('s') => {
+                self.cfg.sweep = !self.cfg.sweep;
+                self.dirty_config = true;
+                self.toast(if self.cfg.sweep { "SWEEP ON".into() } else { "SWEEP OFF: CONTINUOUS DISPLAY".into() });
+            }
+            KeyCode::Char('<') | KeyCode::Char(',') => {
+                self.cfg.sweep_seconds = (self.cfg.sweep_seconds * 1.25).min(30.0);
+                self.dirty_config = true;
+                self.toast(format!("SWEEP {:.1} S", self.cfg.sweep_seconds));
+            }
+            KeyCode::Char('>') | KeyCode::Char('.') => {
+                self.cfg.sweep_seconds = (self.cfg.sweep_seconds / 1.25).max(1.0);
+                self.dirty_config = true;
+                self.toast(format!("SWEEP {:.1} S", self.cfg.sweep_seconds));
+            }
+            KeyCode::Char('g') => self.overlay = Overlay::Input { kind: InputKind::Goto, text: String::new(), error: None },
+            KeyCode::Char('/') => self.overlay = Overlay::Input { kind: InputKind::Filter, text: self.filter.clone().unwrap_or_default(), error: None },
+            KeyCode::Char('o') => {
+                self.cfg.open_scope = !self.cfg.open_scope;
+                self.dirty_config = true;
+                self.toast(if self.cfg.open_scope { "OPEN SCOPE: MAP TO THE EDGES".into() } else { "ROUND SCOPE".into() });
+            }
+            KeyCode::Char('b') => {
+                self.cfg.bell = !self.cfg.bell;
+                self.dirty_config = true;
+                self.toast(if self.cfg.bell { "ALERT BELL ON".into() } else { "ALERT BELL OFF".into() });
+            }
+            KeyCode::Char('p') => self.panel = !self.panel,
+            KeyCode::Char('P') => {
+                self.cfg.mask_position = !self.cfg.mask_position;
+                self.dirty_config = true;
+                self.toast(if self.cfg.mask_position { "POSITION MASKED".into() } else { "POSITION SHOWN".into() });
+            }
+            KeyCode::Char('?') | KeyCode::F(1) => self.overlay = Overlay::Help,
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self, kind: InputKind, q: String) {
+        match kind {
+            InputKind::Filter => {
+                self.filter = (!q.is_empty()).then_some(q);
+                self.overlay = Overlay::None;
+            }
+            InputKind::Goto => {
+                if q.is_empty() {
+                    self.set_input_error("TYPE AN ADDRESS, A PLACE, OR LAT, LON".into());
+                    return;
+                }
+                if self.geocoding {
+                    return;
+                }
+                if let Some(pos) = crate::geocode::parse_coords(&q) {
+                    // Coordinates need no lookup.
+                    self.on_msg(Msg::Geocoded(Ok(Place { pos, label: format!("{:.2}, {:.2}", pos.lat, pos.lon) })));
+                    return;
+                }
+                let Some(tx) = self.tx.clone() else {
+                    self.set_input_error("NO NETWORK IN THIS MODE: USE LAT, LON".into());
+                    return;
+                };
+                self.set_input_error(String::new());
+                self.geocoding = true;
+                std::thread::spawn(move || {
+                    let r = crate::geocode::resolve(&q).map_err(|e| format!("{e:#}").to_uppercase());
+                    let _ = tx.send(Msg::Geocoded(r));
+                });
+            }
+        }
+    }
+
+    fn set_input_error(&mut self, e: String) {
+        if let Overlay::Input { error, .. } = &mut self.overlay {
+            *error = (!e.is_empty()).then_some(e);
+        }
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        if !matches!(self.overlay, Overlay::None) {
+            if matches!(m.kind, MouseEventKind::Down(_)) && !matches!(self.overlay, Overlay::Input { .. }) {
+                self.overlay = Overlay::None;
+            }
+            return;
+        }
+        let (x, y) = (m.column, m.row);
+        let in_scope = x >= self.scope_rect.x && x < self.scope_rect.right() && y >= self.scope_rect.y && y < self.scope_rect.bottom();
+        match m.kind {
+            MouseEventKind::ScrollUp => self.zoom(true),
+            MouseEventKind::ScrollDown => self.zoom(false),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, _, _, hex)) = self.list_hits.iter().find(|(lx, ly, w, _)| y == *ly && x >= *lx && x < lx + w) {
+                    self.selected = Some(hex.clone());
+                    return;
+                }
+                if !in_scope {
+                    return;
+                }
+                let best = self.scope.hits.iter().map(|(hx, hy, h)| ((*hx as i32 - x as i32).pow(2) + 4 * (*hy as i32 - y as i32).pow(2), h)).min_by_key(|(d, _)| *d);
+                match best {
+                    Some((d, h)) if d <= 8 => {
+                        self.selected = Some(h.clone());
+                    }
+                    _ => self.drag = Some((x, y, self.center)),
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let (Some((sx, sy, start)), Some(g)) = (self.drag, self.scope.geom) {
+                    let dx = (x as f64 - sx as f64) * 2.0;
+                    let dy = (y as f64 - sy as f64) * 4.0;
+                    let (de, dn) = (-dx / g.sx(), dy / g.sy());
+                    self.center = Projection::new(start).inverse(de, dn);
+                    self.follow = false;
+                }
+            }
+            MouseEventKind::Up(_) => self.drag = None,
+            _ => {}
+        }
+    }
+
+    /// Settings worth keeping between runs.
+    pub fn config_to_save(&self) -> Config {
+        let mut c = self.cfg.clone();
+        c.range_nm = self.range;
+        c
+    }
+}
+
+/// "FL320", "4500FT", "GND".
+pub fn alt_text(alt: Option<i32>, ground: bool) -> String {
+    if ground {
+        return "GND".into();
+    }
+    match alt {
+        Some(a) if a >= 18_000 => format!("FL{:03}", (a + 50) / 100),
+        Some(a) => format!("{}FT", a.max(0)),
+        None => "ALT?".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feed::{Altitude, Contact};
+
+    fn app() -> App {
+        let mut cfg = Config::default();
+        cfg.home = Some(Home { lat: 40.0, lon: -100.0, label: "Test".into() });
+        cfg.intro = false;
+        cfg.theme = "phosphor".into();
+        let map = crate::mapdata::load().unwrap();
+        App::new(cfg, map, false, 1000.0, None)
+    }
+
+    fn contact(hex: &str, pos: LatLon, t: f64) -> Contact {
+        let mut c = Contact::blank(hex);
+        c.pos = Some(pos);
+        c.pos_time = t;
+        c.seen_time = t;
+        c.gs = Some(300.0);
+        c.track = Some(180.0);
+        c.alt = Some(Altitude::Feet(20000));
+        c.callsign = Some(hex.to_uppercase());
+        c
+    }
+
+    fn snap(cs: Vec<Contact>) -> Snapshot {
+        Snapshot { contacts: cs, statuses: vec![], at: 0.0 }
+    }
+
+    fn key(c: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(c, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn zoom_walks_the_range_steps() {
+        let mut a = app();
+        a.range = 100.0;
+        a.zoom(true);
+        assert_eq!(a.range, 75.0);
+        a.zoom(false);
+        a.zoom(false);
+        assert_eq!(a.range, 150.0);
+        a.range = 5000.0;
+        a.zoom(false);
+        assert_eq!(a.range, 5000.0, "stops at the widest");
+        a.range = 2.0;
+        a.zoom(true);
+        assert_eq!(a.range, 2.0, "stops at the closest");
+    }
+
+    #[test]
+    fn only_tracks_in_scope_are_listed_nearest_first() {
+        let mut a = app();
+        let home = a.home;
+        a.on_snapshot(snap(vec![
+            contact("far", geo::destination(home, 90.0, 500.0), 1000.0),
+            contact("b", geo::destination(home, 0.0, 60.0), 1000.0),
+            contact("a", geo::destination(home, 200.0, 20.0), 1000.0),
+        ]));
+        a.update(0.0, 1000.0);
+        let hexes: Vec<&str> = a.visible.iter().map(|v| v.hex.as_str()).collect();
+        assert_eq!(hexes, vec!["a", "b"]);
+        a.on_event(key(KeyCode::Tab));
+        assert_eq!(a.selected.as_deref(), Some("a"));
+        a.on_event(key(KeyCode::Tab));
+        assert_eq!(a.selected.as_deref(), Some("b"));
+        a.on_event(key(KeyCode::Tab));
+        assert_eq!(a.selected.as_deref(), Some("a"), "wraps");
+    }
+
+    #[test]
+    fn the_sweep_paints_targets_as_it_passes() {
+        let mut a = app();
+        let home = a.home;
+        a.on_snapshot(snap(vec![contact("e", geo::destination(home, 90.0, 30.0), 1000.0)]));
+        a.sweep_angle = 0.0;
+        a.update(0.5, 1000.5); // 45 degrees of a 4 s sweep: not there yet
+        assert!(a.tracks.get("e").unwrap().painted.is_none());
+        a.update(0.6, 1001.1); // past 90 (the target has drifted a hair south)
+        let p = a.tracks.get("e").unwrap().painted.expect("painted");
+        assert_eq!(p.t, 1001.1);
+    }
+
+    #[test]
+    fn traffic_already_close_at_start_is_not_an_alert() {
+        let mut a = app();
+        let home = a.home;
+        a.on_snapshot(snap(vec![contact("x", geo::destination(home, 0.0, 10.0), 1000.0)]));
+        a.update(0.0, 1000.0);
+        assert!(a.banner.is_none());
+        assert!(a.log.iter().any(|l| l.text.contains("ALREADY INSIDE")));
+    }
+
+    #[test]
+    fn close_traffic_raises_one_alert_until_it_leaves() {
+        let mut a = app();
+        let home = a.home;
+        a.on_snapshot(snap(vec![contact("y", geo::destination(home, 90.0, 80.0), 1000.0)]));
+        a.update(0.0, 1000.0);
+        a.on_snapshot(snap(vec![contact("y", geo::destination(home, 90.0, 80.0), 1005.0), contact("x", geo::destination(home, 0.0, 10.0), 1005.0)]));
+        a.update(0.0, 1005.0);
+        assert!(a.banner.as_ref().is_some_and(|b| b.kind == EvKind::Close && b.text.contains("INBOUND")), "south-bound from the north is inbound");
+        let n = a.log.iter().filter(|l| l.kind == EvKind::Close).count();
+        a.update(0.05, 1000.05);
+        assert_eq!(a.log.iter().filter(|l| l.kind == EvKind::Close).count(), n, "no repeat");
+    }
+
+    #[test]
+    fn emergency_squawks_alert() {
+        let mut a = app();
+        let home = a.home;
+        let mut c = contact("sq", geo::destination(home, 45.0, 80.0), 1000.0);
+        c.squawk = Some("7700".into());
+        a.on_snapshot(snap(vec![c]));
+        a.update(0.0, 1000.0);
+        assert!(a.log.iter().any(|l| l.kind == EvKind::Emergency && l.text.contains("7700")));
+    }
+
+    #[test]
+    fn typing_at_a_prompt_is_text_not_commands() {
+        let mut a = app();
+        a.on_event(key(KeyCode::Char('/')));
+        for c in "qk35".chars() {
+            a.on_event(key(KeyCode::Char(c)));
+        }
+        assert!(!a.quit);
+        a.on_event(key(KeyCode::Enter));
+        assert_eq!(a.filter.as_deref(), Some("qk35"));
+        a.on_event(key(KeyCode::Esc));
+        assert_eq!(a.filter, None, "esc clears the filter");
+    }
+
+    #[test]
+    fn layer_menu_toggles_by_number() {
+        let mut a = app();
+        a.on_event(key(KeyCode::Char('m')));
+        assert_eq!(a.overlay, Overlay::Layers);
+        a.on_event(key(KeyCode::Char('3')));
+        assert!(!a.cfg.layers.states);
+        a.on_event(key(KeyCode::Esc));
+        assert_eq!(a.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn altitude_text() {
+        assert_eq!(alt_text(Some(31975), false), "FL320");
+        assert_eq!(alt_text(Some(4500), false), "4500FT");
+        assert_eq!(alt_text(Some(-40), false), "0FT");
+        assert_eq!(alt_text(None, true), "GND");
+        assert_eq!(alt_text(None, false), "ALT?");
+    }
+}

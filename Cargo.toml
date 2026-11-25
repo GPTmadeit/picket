@@ -1,0 +1,42 @@
+[package]
+name = "picket"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "An old-school radar scope for your terminal that tracks military aircraft around you"
+repository = "https://github.com/GPTmadeit/picket"
+readme = "README.md"
+include = ["src/**/*", "assets/world.bin.gz", "README.md", "LICENSE", "Cargo.toml"]
+
+[[bin]]
+name = "picket"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+flate2 = "1"
+ratatui = "0.30"
+self-replace = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+toml = "0.8"
+ureq = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# The map decoder and rasteriser are hot loops; keep debug builds usable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
