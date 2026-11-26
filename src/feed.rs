@@ -15,15 +15,32 @@ use std::time::{Duration, Instant};
 pub enum FeedId {
     AdsbFi,
     AdsbLol,
+    AisStream,
+    Digitraffic,
 }
 
 impl FeedId {
+    /// The aircraft feeds.
     pub const ALL: [FeedId; 2] = [FeedId::AdsbFi, FeedId::AdsbLol];
+    /// The ship feeds.
+    pub const SEA: [FeedId; 2] = [FeedId::AisStream, FeedId::Digitraffic];
 
     pub fn name(self) -> &'static str {
         match self {
             FeedId::AdsbFi => "adsb.fi",
             FeedId::AdsbLol => "adsb.lol",
+            FeedId::AisStream => "aisstream",
+            FeedId::Digitraffic => "digitraffic",
+        }
+    }
+
+    /// What the footer calls it.
+    pub fn short(self) -> &'static str {
+        match self {
+            FeedId::AdsbFi => "ADSB.FI",
+            FeedId::AdsbLol => "ADSB.LOL",
+            FeedId::AisStream => "AIS",
+            FeedId::Digitraffic => "FI-AIS",
         }
     }
 
@@ -31,6 +48,8 @@ impl FeedId {
         match self {
             FeedId::AdsbFi => "https://opendata.adsb.fi/api/v2/mil",
             FeedId::AdsbLol => "https://api.adsb.lol/v2/mil",
+            FeedId::AisStream => "wss://stream.aisstream.io/v0/stream",
+            FeedId::Digitraffic => "https://meri.digitraffic.fi/api/ais/v1",
         }
     }
 
@@ -38,12 +57,56 @@ impl FeedId {
         match self {
             FeedId::AdsbFi => 1,
             FeedId::AdsbLol => 2,
+            FeedId::AisStream => 4,
+            FeedId::Digitraffic => 8,
         }
     }
 
-    pub fn from_name(s: &str) -> Option<FeedId> {
-        FeedId::ALL.into_iter().find(|f| f.name().eq_ignore_ascii_case(s.trim()))
+    pub fn is_sea(self) -> bool {
+        FeedId::SEA.contains(&self)
     }
+
+    pub fn from_name(s: &str) -> Option<FeedId> {
+        let s = s.trim().trim_end_matches(".io");
+        FeedId::ALL.into_iter().chain(FeedId::SEA).find(|f| f.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Air traffic from ADS-B, or ships from AIS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Domain {
+    Air,
+    Sea,
+}
+
+impl Domain {
+    pub fn bit(self) -> u8 {
+        match self {
+            Domain::Air => 1,
+            Domain::Sea => 2,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Domain::Air => "AIR",
+            Domain::Sea => "SEA",
+        }
+    }
+}
+
+/// What AIS says about a ship beyond where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShipInfo {
+    pub mmsi: u32,
+    pub role: crate::milinfo::Role,
+    pub ship_type: Option<u8>,
+    pub imo: Option<u32>,
+    pub dest: Option<String>,
+    pub nav_status: Option<u8>,
+    pub length_m: Option<u16>,
+    pub beam_m: Option<u16>,
+    pub heading: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +122,7 @@ pub enum Source {
     Tisb,
     Adsr,
     ModeS,
+    Ais,
     Other,
 }
 
@@ -81,15 +145,20 @@ impl Source {
             Source::Tisb => "TIS-B",
             Source::Adsr => "ADS-R",
             Source::ModeS => "MODE-S",
+            Source::Ais => "AIS",
             Source::Other => "OTHER",
         }
     }
 }
 
-/// One aircraft as a feed reported it, normalised.
+/// One aircraft (or ship) as a feed reported it, normalised. Ships use the same fields where
+/// they mean the same thing: `hex` holds the MMSI, `callsign` the ship's name, `reg` its radio
+/// call sign, `gs` and `track` its speed and course over ground; the rest is in `ship`.
 #[derive(Clone, Debug)]
 pub struct Contact {
     pub hex: String,
+    pub domain: Domain,
+    pub ship: Option<ShipInfo>,
     pub callsign: Option<String>,
     pub reg: Option<String>,
     pub icao_type: Option<String>,
@@ -124,6 +193,8 @@ impl Contact {
     pub fn blank(hex: &str) -> Contact {
         Contact {
             hex: hex.to_string(),
+            domain: Domain::Air,
+            ship: None,
             callsign: None,
             reg: None,
             icao_type: None,
@@ -150,12 +221,24 @@ impl Contact {
         }
     }
 
+    pub fn is_sea(&self) -> bool {
+        self.domain == Domain::Sea
+    }
+
     /// Ground vehicles and fixed transmitters ride along in the military list; they aren't air traffic.
     pub fn is_surface_thing(&self) -> bool {
         let cat = self.category.as_deref().unwrap_or("");
         let surface_cat = cat.len() == 2 && cat.starts_with('C') && cat != "C0";
         let surface_type = matches!(self.icao_type.as_deref(), Some("TWR" | "GND" | "SERV" | "EMER"));
         surface_cat || surface_type
+    }
+
+    /// A name for tight spaces (lists, tags): a ship loses its hull prefix.
+    pub fn short_ident(&self) -> String {
+        match (&self.ship, &self.callsign) {
+            (Some(_), Some(n)) => crate::naval::short_name(n),
+            _ => self.ident(),
+        }
     }
 
     /// The name to show: callsign, else registration, else the address.
@@ -282,6 +365,16 @@ pub struct FeedStatus {
     pub latency_ms: u64,
     pub error: Option<String>,
     pub last_ok: Option<f64>,
+    /// Not in use right now (a regional feed while you look elsewhere); left out of the footer.
+    pub idle: bool,
+    /// A line for the help screen's data-link section.
+    pub detail: Option<String>,
+}
+
+impl FeedStatus {
+    pub fn new(id: FeedId, ok: bool) -> FeedStatus {
+        FeedStatus { id, ok, count: 0, latency_ms: 0, error: None, last_ok: None, idle: false, detail: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +382,8 @@ pub struct Snapshot {
     pub contacts: Vec<Contact>,
     pub statuses: Vec<FeedStatus>,
     pub at: f64,
+    /// The kinds of traffic this snapshot is the whole truth about.
+    pub covers: &'static [Domain],
 }
 
 pub fn agent() -> ureq::Agent {
@@ -351,7 +446,7 @@ pub fn spawn<M: Send + 'static>(feeds: Vec<FeedId>, interval: Duration, stop: Ar
                             st.0 = Some(at);
                             st.1 = 0;
                             st.2 = Instant::now();
-                            statuses.push(FeedStatus { id, ok: true, count: list.len(), latency_ms: ms, error: None, last_ok: st.0 });
+                            statuses.push(FeedStatus { count: list.len(), latency_ms: ms, last_ok: st.0, ..FeedStatus::new(id, true) });
                             lists.push(list);
                         }
                         Err(e) => {
@@ -359,11 +454,11 @@ pub fn spawn<M: Send + 'static>(feeds: Vec<FeedId>, interval: Duration, stop: Ar
                             st.1 = (st.1 + 1).min(6);
                             let wait = (interval * (1 << st.1)).min(Duration::from_secs(120));
                             st.2 = Instant::now() + wait;
-                            statuses.push(FeedStatus { id, ok: false, count: 0, latency_ms: ms, error: Some(e.to_string()), last_ok: st.0 });
+                            statuses.push(FeedStatus { latency_ms: ms, error: Some(e.to_string()), last_ok: st.0, ..FeedStatus::new(id, false) });
                         }
                     }
                 }
-                if !statuses.is_empty() && tx.send(wrap(Snapshot { contacts: merge(lists), statuses, at: crate::now() })).is_err() {
+                if !statuses.is_empty() && tx.send(wrap(Snapshot { contacts: merge(lists), statuses, at: crate::now(), covers: &[Domain::Air] })).is_err() {
                     return;
                 }
                 while round.elapsed() < interval && !stop.load(Ordering::Relaxed) {
@@ -464,6 +559,11 @@ mod tests {
             assert_eq!(FeedId::from_name(f.name()), Some(f));
         }
         assert_eq!(FeedId::from_name("ADSB.LOL"), Some(FeedId::AdsbLol));
+        assert_eq!(FeedId::from_name("aisstream.io"), Some(FeedId::AisStream));
         assert_eq!(FeedId::from_name("nope"), None);
+        for f in FeedId::SEA {
+            assert_eq!(FeedId::from_name(f.name()), Some(f));
+            assert!(f.is_sea());
+        }
     }
 }

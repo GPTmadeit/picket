@@ -1,8 +1,9 @@
 //! `picket demo`: invented traffic flying invented patterns around your position, for trying the
 //! scope when the sky is quiet. Nothing here is a real aircraft.
 
-use crate::feed::{Altitude, Contact, Snapshot, Source};
+use crate::feed::{Altitude, Contact, Domain, ShipInfo, Snapshot, Source};
 use crate::geo::{self, LatLon, Projection};
+use crate::milinfo::Role;
 
 #[derive(Clone, Copy)]
 enum Path {
@@ -37,6 +38,27 @@ const FLEET: &[Sim] = &[
     Sim { hex: "ae5a09", call: "TALON21", typ: "T38", desc: "Northrop T-38C Talon", cat: "A2", reg: "65-10421", gs: 380.0, alt: 12000, alt_wobble: 1500, path: Path::Orbit { brg: 20.0, dist: 26.0, a: 5.0, b: 5.0, rot: 0.0, phase: 90.0, ccw: false } },
     Sim { hex: "ae5a0a", call: "BRAWL41", typ: "Q9", desc: "General Atomics MQ-9 Reaper", cat: "B6", reg: "17-4310", gs: 170.0, alt: 16000, alt_wobble: 0, path: Path::Orbit { brg: 250.0, dist: 30.0, a: 3.5, b: 3.5, rot: 0.0, phase: 0.0, ccw: true } },
     Sim { hex: "ae5a0b", call: "TABOO12", typ: "B52", desc: "Boeing B-52H Stratofortress", cat: "A5", reg: "61-0012", gs: 430.0, alt: 35000, alt_wobble: 0, path: Path::Transit { brg: 0.0, dist: 170.0, heading: 172.0, len: 340.0, offset: 0.15 } },
+];
+
+struct SimShip {
+    mmsi: &'static str,
+    name: &'static str,
+    call: &'static str,
+    role: Role,
+    service: Option<&'static str>,
+    ship_type: u8,
+    len: u16,
+    kt: f64,
+    nav: u8,
+    dest: &'static str,
+    path: Path,
+}
+
+/// Invented ships (invented names too), steaming invented courses.
+const FLOTILLA: &[SimShip] = &[
+    SimShip { mmsi: "369990001", name: "USS KESTREL", call: "NKST", role: Role::Warship, service: Some("US NAVY"), ship_type: 35, len: 155, kt: 18.0, nav: 0, dest: "", path: Path::Transit { brg: 200.0, dist: 60.0, heading: 25.0, len: 140.0, offset: 0.3 } },
+    SimShip { mmsi: "366990002", name: "USCGC SENTRY", call: "NSEN", role: Role::CoastGuard, service: Some("US COAST GUARD"), ship_type: 55, len: 127, kt: 11.0, nav: 0, dest: "PATROL", path: Path::Orbit { brg: 120.0, dist: 22.0, a: 9.0, b: 4.0, rot: 40.0, phase: 0.0, ccw: false } },
+    SimShip { mmsi: "369990003", name: "USNS RANGELY", call: "NRNG", role: Role::Auxiliary, service: Some("MILITARY SEALIFT COMMAND"), ship_type: 70, len: 206, kt: 0.0, nav: 1, dest: "ANCHORAGE B", path: Path::Orbit { brg: 75.0, dist: 35.0, a: 0.01, b: 0.01, rot: 0.0, phase: 0.0, ccw: false } },
 ];
 
 /// (east, north) NM from home at time t.
@@ -92,7 +114,38 @@ pub fn snapshot(home: LatLon, t: f64) -> Snapshot {
         c.squawk = Some(if emergency { "7700".into() } else { format!("{:04}", 4000 + i * 11) });
         contacts.push(c);
     }
-    Snapshot { contacts, statuses: vec![], at: t }
+    for (i, s) in FLOTILLA.iter().enumerate() {
+        let pt = t - 3.0 - i as f64 * 2.0;
+        let (e, n) = place(s.path, s.kt, pt);
+        let (e2, n2) = place(s.path, s.kt.max(0.1), pt + 60.0);
+        let pos = proj.inverse(e, n);
+        let (_, course) = geo::range_bearing(pos, proj.inverse(e2, n2));
+        let mut c = Contact::blank(s.mmsi);
+        c.domain = Domain::Sea;
+        c.callsign = Some(s.name.into());
+        c.reg = Some(s.call.into());
+        c.desc = Some(format!("{} (AIS TYPE {})", crate::naval::type_text(s.ship_type), s.ship_type));
+        c.operator = s.service.map(String::from);
+        c.gs = Some(s.kt);
+        c.track = (s.kt > 0.0).then_some(course);
+        c.pos = Some(pos);
+        c.pos_time = pt;
+        c.seen_time = pt;
+        c.source = Source::Ais;
+        c.ship = Some(ShipInfo {
+            mmsi: s.mmsi.parse().expect("demo MMSI"),
+            role: s.role,
+            ship_type: Some(s.ship_type),
+            imo: None,
+            dest: (!s.dest.is_empty()).then(|| s.dest.to_string()),
+            nav_status: Some(s.nav),
+            length_m: Some(s.len),
+            beam_m: Some(s.len / 8),
+            heading: (s.kt > 0.0).then_some(course.round()),
+        });
+        contacts.push(c);
+    }
+    Snapshot { contacts, statuses: vec![], at: t, covers: &[Domain::Air, Domain::Sea] }
 }
 
 #[cfg(test)]
@@ -109,9 +162,12 @@ mod tests {
             let kt = d / 10.0 * 3600.0;
             let want = x.gs.unwrap();
             // Ellipses speed up and slow down; transits can wrap round.
-            assert!(kt < want * 1.6, "{} flew {kt:.0} kt, expected about {want}", x.hex);
+            assert!(kt < want * 1.6 + 0.5, "{} went {kt:.0} kt, expected about {want}", x.hex);
         }
         assert!(a.contacts.iter().all(|c| c.pos.unwrap().is_valid()));
+        let ships: Vec<_> = a.contacts.iter().filter(|c| c.is_sea()).collect();
+        assert_eq!(ships.len(), FLOTILLA.len());
+        assert!(ships.iter().all(|c| c.ship.is_some() && c.alt.is_none()));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! picket: an old-school radar scope in the terminal, tracking military aircraft around you.
+//! picket: an old-school radar scope in the terminal, tracking military aircraft and ships
+//! around you.
 
 mod app;
 mod config;
@@ -9,11 +10,14 @@ mod geocode;
 mod mapdata;
 mod mgrs;
 mod milinfo;
+mod naval;
 mod scope;
+mod ships;
 mod theme;
 mod tracks;
 mod ui;
 mod update;
+mod ws;
 
 use anyhow::{Context, Result, bail};
 use app::{App, Msg};
@@ -32,7 +36,7 @@ pub fn now() -> f64 {
 }
 
 #[derive(Parser)]
-#[command(name = "picket", version, about = "An old-school radar scope for your terminal that tracks military aircraft around you")]
+#[command(name = "picket", version, about = "An old-school radar scope for your terminal that tracks military aircraft and ships around you")]
 struct Cli {
     /// Your area of operations: an address, a town, or "lat, lon". Saved for next time.
     #[arg(long, global = true, value_name = "PLACE")]
@@ -54,11 +58,19 @@ struct Cli {
 enum Cmd {
     /// Open the scope with invented traffic (for when the sky is quiet)
     Demo,
-    /// Print the military aircraft in range and exit
+    /// Print the military aircraft and ships in range and exit
     List {
         /// JSON instead of a table
         #[arg(long)]
         json: bool,
+        /// Seconds to listen to AIS for ships (moored ships only report every few minutes)
+        #[arg(long, default_value_t = 20, value_name = "S")]
+        listen: u64,
+    },
+    /// Save your free aisstream.io key, which turns on ships worldwide (no key: show how to get one)
+    AisKey {
+        /// The key; "none" removes the saved one
+        key: Option<String>,
     },
     /// Update to the latest release on GitHub
     Update {
@@ -143,7 +155,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         None => run(cfg, false, intro),
         Some(Cmd::Demo) => run(cfg, true, intro),
-        Some(Cmd::List { json }) => list(&cfg, json),
+        Some(Cmd::List { json, listen }) => list(&cfg, json, listen),
+        Some(Cmd::AisKey { key }) => cmd_ais_key(cfg, key),
         Some(Cmd::Update { check }) => cmd_update(check),
         Some(Cmd::Render { size, seconds, live, select, overlay, aspect, open, bench, out }) => {
             cfg.open_scope = open;
@@ -153,8 +166,13 @@ fn main() -> Result<()> {
 }
 
 fn feeds_of(cfg: &Config) -> Vec<FeedId> {
-    let v: Vec<FeedId> = cfg.feeds.iter().filter_map(|f| FeedId::from_name(f)).collect();
+    let v: Vec<FeedId> = cfg.feeds.iter().filter_map(|f| FeedId::from_name(f)).filter(|f| !f.is_sea()).collect();
     if v.is_empty() { FeedId::ALL.to_vec() } else { v }
+}
+
+/// The ship feeds asked for (none, if the list is empty).
+fn ship_feeds_of(cfg: &Config) -> Vec<FeedId> {
+    cfg.ship_feeds.iter().filter_map(|f| FeedId::from_name(f)).filter(|f| f.is_sea()).collect()
 }
 
 /// The terminal, with output gathered into one write per frame.
@@ -193,8 +211,15 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     }
     let (tx, rx) = mpsc::channel::<Msg>();
     let stop = Arc::new(AtomicBool::new(false));
+    let mut ship_link = None;
     if !demo {
         feed::spawn(feeds_of(&cfg), Duration::from_secs_f64(cfg.poll_seconds), stop.clone(), tx.clone(), Msg::Snapshot);
+        let sea = ship_feeds_of(&cfg);
+        if !sea.is_empty() {
+            let shared: ships::Shared = Default::default();
+            ships::spawn(shared.clone(), sea, stop.clone(), tx.clone(), Msg::Snapshot);
+            ship_link = Some(shared);
+        }
     }
     if cfg.check_updates {
         let tx = tx.clone();
@@ -207,6 +232,8 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     let aspect = dot_aspect(&cfg);
     let mut app = App::new(cfg, map, demo, now(), Some(tx));
     app.dot_aspect = aspect;
+    app.ships = ship_link;
+    app.push_ship_settings();
     if !intro && matches!(app.overlay, app::Overlay::Intro { .. }) {
         app.overlay = app::Overlay::None;
     }
@@ -294,62 +321,220 @@ fn fetch_once(cfg: &Config) -> Result<feed::Snapshot> {
     Ok(snap)
 }
 
-fn list(cfg: &Config, json: bool) -> Result<()> {
+/// Listens to the ship feeds for a while and returns the last word on military ships.
+fn collect_ships(cfg: &Config, home: geo::LatLon, seconds: u64) -> Option<feed::Snapshot> {
+    let sea = ship_feeds_of(cfg);
+    if sea.is_empty() || seconds == 0 {
+        return None;
+    }
+    let shared: ships::Shared = Default::default();
+    if let Ok(mut w) = shared.lock() {
+        *w = ships::Wanted { key: cfg.ais_key(), view: Some((home, cfg.range_nm)), world: cfg.ais_area == "world" };
+    }
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    ships::spawn(shared, sea, stop.clone(), tx, |s| s);
+    let until = Instant::now() + Duration::from_secs(seconds);
+    let mut last = None;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(s) => last = Some(s),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    last
+}
+
+fn list(cfg: &Config, json: bool, listen: u64) -> Result<()> {
     let Some(h) = &cfg.home else {
         bail!("no location yet: run `picket --at \"your town\" list`, or start picket once and set it");
     };
     let home = geo::LatLon::new(h.lat, h.lon);
+    let sea_wanted = !ship_feeds_of(cfg).is_empty() && listen > 0;
+    let ship_thread = {
+        let cfg = cfg.clone();
+        std::thread::spawn(move || collect_ships(&cfg, home, listen))
+    };
+    if sea_wanted && !json {
+        eprintln!("listening to AIS for {listen} s for ships…");
+    }
     let snap = fetch_once(cfg)?;
+    let sea = ship_thread.join().ok().flatten();
     let t = now();
+    let mut contacts: Vec<&feed::Contact> = snap.contacts.iter().collect();
+    if let Some(s) = &sea {
+        contacts.extend(s.contacts.iter());
+    }
     let mut rows = vec![];
-    for c in &snap.contacts {
+    let mut outside = vec![];
+    for c in contacts {
         let Some(p) = c.pos else { continue };
         let (r, b) = geo::range_bearing(home, p);
         if r <= cfg.range_nm {
             rows.push((r, b, c));
+        } else {
+            outside.push((r, b, c));
         }
     }
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    outside.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let role_of = |c: &feed::Contact| match &c.ship {
+        Some(s) => s.role,
+        None => milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref()).role,
+    };
     if json {
         let v: Vec<serde_json::Value> = rows
             .iter()
             .map(|(r, b, c)| {
-                serde_json::json!({
-                    "hex": c.hex, "callsign": c.callsign, "registration": c.reg, "type": c.icao_type,
-                    "description": c.desc, "operator": c.operator, "squawk": c.squawk,
-                    "altitude_ft": match c.alt { Some(feed::Altitude::Feet(a)) => Some(a), Some(feed::Altitude::Ground) => Some(0), None => None },
-                    "on_ground": c.alt == Some(feed::Altitude::Ground),
+                let mut o = serde_json::json!({
+                    "kind": c.domain.code().to_ascii_lowercase(),
+                    "callsign": c.callsign, "type": c.icao_type, "description": c.desc, "operator": c.operator,
                     "ground_speed_kt": c.gs, "track_deg": c.track, "lat": c.pos.map(|p| p.lat), "lon": c.pos.map(|p| p.lon),
                     "range_nm": (r * 10.0).round() / 10.0, "bearing_deg": b.round(), "position_age_s": (t - c.pos_time).max(0.0).round(),
-                    "role": milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref()).role.code(),
-                })
+                    "role": role_of(c).code(),
+                });
+                match &c.ship {
+                    Some(s) => {
+                        o["name"] = serde_json::json!(c.callsign);
+                        o["mmsi"] = serde_json::json!(s.mmsi);
+                        o["radio_callsign"] = serde_json::json!(c.reg);
+                        o["ais_ship_type"] = serde_json::json!(s.ship_type);
+                        o["imo"] = serde_json::json!(s.imo);
+                        o["destination"] = serde_json::json!(s.dest);
+                        o["nav_status"] = serde_json::json!(s.nav_status.and_then(naval::nav_status_text));
+                        o["length_m"] = serde_json::json!(s.length_m);
+                        o["heading_deg"] = serde_json::json!(s.heading);
+                        o["flag"] = serde_json::json!(naval::country_of_mmsi(s.mmsi));
+                    }
+                    None => {
+                        o["hex"] = serde_json::json!(c.hex);
+                        o["registration"] = serde_json::json!(c.reg);
+                        o["squawk"] = serde_json::json!(c.squawk);
+                        o["altitude_ft"] = serde_json::json!(match c.alt { Some(feed::Altitude::Feet(a)) => Some(a), Some(feed::Altitude::Ground) => Some(0), None => None });
+                        o["on_ground"] = serde_json::json!(c.alt == Some(feed::Altitude::Ground));
+                    }
+                }
+                o
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     let world = snap.contacts.iter().filter(|c| c.pos.is_some()).count();
-    println!("{} military aircraft within {} NM of {} ({} worldwide)", rows.len(), scope::fmt_nm(cfg.range_nm), h.label, world);
+    let (air_n, sea_n) = (rows.iter().filter(|r| !r.2.is_sea()).count(), rows.iter().filter(|r| r.2.is_sea()).count());
+    let sea_note = match &sea {
+        Some(s) => {
+            let held = s.contacts.len();
+            let why: Vec<String> = s.statuses.iter().filter(|st| !st.ok && !st.idle).map(|st| format!("{}: {}", st.id.name(), st.error.clone().unwrap_or_default())).collect();
+            let mut note = format!(", {sea_n} ships ({held} military ships heard in {listen} s)");
+            if why.iter().any(|w| w.contains(ships::NO_KEY)) {
+                note.push_str("; ships outside the Baltic need a free aisstream.io key (`picket ais-key`)");
+            } else if !why.is_empty() {
+                note.push_str(&format!("; {}", why.join("; ")));
+            }
+            note
+        }
+        None => String::new(),
+    };
+    println!("{air_n} military aircraft within {} NM of {} ({world} worldwide){sea_note}", scope::fmt_nm(cfg.range_nm), h.label);
     if rows.is_empty() {
+        if let Some((r, b, c)) = outside.first() {
+            let what = c.icao_type.clone().unwrap_or_else(|| role_of(c).code().into());
+            println!("nearest: {} {what} {:03.0}° {:.0} NM", c.ident(), b, r);
+        }
+        let mut regions = [0usize; 7];
+        for c in &snap.contacts {
+            if let Some(p) = c.pos {
+                regions[app::region_of(p)] += 1;
+            }
+        }
+        let parts: Vec<String> = app::REGIONS.iter().zip(regions).map(|(n, k)| format!("{n} {k}")).collect();
+        println!("military aircraft up now: {}", parts.join(" · "));
         return Ok(());
     }
-    println!("{:<9} {:<5} {:<4} {:>6} {:>4} {:>4} {:>6}  {:<7} {:<10} {}", "CALLSIGN", "TYPE", "ROLE", "ALT", "GS", "BRG", "RNG", "HEX", "REG", "DESCRIPTION");
+    println!("{:<14} {:<5} {:<4} {:>6} {:>4} {:>4} {:>6}  {:<9} {:<10} DESCRIPTION", "CALLSIGN/NAME", "TYPE", "ROLE", "ALT", "GS", "BRG", "RNG", "HEX/MMSI", "REG/CALL");
     for (r, b, c) in rows {
-        let role = milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref()).role;
-        let alt = app::alt_text(match c.alt { Some(feed::Altitude::Feet(a)) => Some(a), _ => None }, c.alt == Some(feed::Altitude::Ground));
+        let role = role_of(c);
+        let (typ, alt, id, desc) = match &c.ship {
+            Some(s) => {
+                let state = s.nav_status.and_then(naval::nav_status_text).unwrap_or("");
+                let mut d = c.operator.clone().unwrap_or_else(|| c.desc.clone().unwrap_or_default());
+                if let Some(dest) = &s.dest {
+                    d.push_str(&format!(" → {dest}"));
+                }
+                if !state.is_empty() {
+                    d.push_str(&format!(" ({})", state.to_lowercase()));
+                }
+                ("SHIP".to_string(), naval::nav_status_short(s.nav_status, c.gs).to_string(), s.mmsi.to_string(), d)
+            }
+            None => (
+                c.icao_type.clone().unwrap_or("-".into()),
+                app::alt_text(match c.alt { Some(feed::Altitude::Feet(a)) => Some(a), _ => None }, c.alt == Some(feed::Altitude::Ground)),
+                c.hex.to_uppercase(),
+                c.desc.clone().unwrap_or_default(),
+            ),
+        };
         println!(
-            "{:<9} {:<5} {:<4} {:>6} {:>4} {:>4} {:>6}  {:<7} {:<10} {}",
-            c.callsign.clone().unwrap_or("-".into()),
-            c.icao_type.clone().unwrap_or("-".into()),
+            "{:<14} {:<5} {:<4} {:>6} {:>4} {:>4} {:>6}  {:<9} {:<10} {}",
+            c.callsign.clone().unwrap_or("-".into()).chars().take(14).collect::<String>(),
+            typ,
             role.code(),
             alt,
             c.gs.map(|g| format!("{g:.0}")).unwrap_or("-".into()),
             format!("{b:03.0}"),
             format!("{r:.1}"),
-            c.hex.to_uppercase(),
+            id,
             c.reg.clone().unwrap_or("-".into()),
-            c.desc.clone().unwrap_or_default()
+            desc
         );
+    }
+    Ok(())
+}
+
+fn cmd_ais_key(mut cfg: Config, key: Option<String>) -> Result<()> {
+    let Some(k) = key.map(|k| k.trim().to_string()) else {
+        match cfg.ais_key() {
+            Some(k) => println!("an aisstream.io key is set (…{}); ships are on", k.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()),
+            None => println!("no aisstream.io key yet, so ships are limited to the Baltic (Digitraffic)."),
+        }
+        println!("\nTo see military ships worldwide, get a free key:");
+        println!("  1. go to https://aisstream.io and sign in (GitHub)");
+        println!("  2. open API Keys and create one");
+        println!("  3. run `picket ais-key YOUR_KEY` (or press `a` in the scope and paste it)");
+        println!("\nThe key is kept only in {}.", config::path().map(|p| p.display().to_string()).unwrap_or_else(|| "your picket settings".into()));
+        println!("aisstream.io is sent the key and a box of whole 10-degree squares around what you look at, never your position.");
+        return Ok(());
+    };
+    // Settings on disk, not the ones adjusted by this run's flags.
+    let mut disk = Config::load().unwrap_or_else(|_| cfg.clone());
+    if k.eq_ignore_ascii_case("none") || k.is_empty() {
+        disk.aisstream_key = None;
+        disk.save()?;
+        println!("aisstream.io key removed");
+        return Ok(());
+    }
+    if !(16..=128).contains(&k.len()) || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("that doesn't look like an aisstream.io key (letters and digits, about 40 of them)");
+    }
+    disk.aisstream_key = Some(k.clone());
+    disk.save()?;
+    cfg.aisstream_key = Some(k);
+    println!("saved. Checking it with aisstream.io…");
+    let home = cfg.home.as_ref().map(|h| geo::LatLon::new(h.lat, h.lon)).unwrap_or(app::CONUS);
+    let mut probe = cfg.clone();
+    probe.ship_feeds = vec!["aisstream".into()];
+    match collect_ships(&probe, home, 20) {
+        Some(s) => match s.statuses.iter().find(|st| st.id == FeedId::AisStream) {
+            Some(st) if st.ok => println!("connected: {}", st.detail.clone().unwrap_or_else(|| "receiving".into())),
+            Some(st) if st.error.as_deref() == Some(ships::CONNECTING) => {
+                println!("aisstream.io hasn't answered yet. It has outages now and then; picket keeps trying in the background.")
+            }
+            Some(st) => println!("not connected: {}. picket keeps trying in the background.", st.error.clone().unwrap_or_else(|| "no reply".into())),
+            None => println!("no answer from aisstream.io yet"),
+        },
+        None => println!("no answer from aisstream.io yet"),
     }
     Ok(())
 }

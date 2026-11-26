@@ -1,5 +1,5 @@
-//! Settings, kept in ~/.config/picket/config.toml (or $PICKET_CONFIG_DIR). Your location is
-//! stored only there, on this machine.
+//! Settings, kept in ~/.config/picket/config.toml (or $PICKET_CONFIG_DIR). Your location and
+//! your aisstream.io key are stored only there, on this machine, readable only by you.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,11 +24,13 @@ pub struct Layers {
     pub rings: bool,
     pub trails: bool,
     pub vectors: bool,
+    pub aircraft: bool,
+    pub ships: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true }
+        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true, aircraft: true, ships: true }
     }
 }
 
@@ -53,6 +55,14 @@ pub struct Config {
     pub poll_seconds: f64,
     pub fps: u32,
     pub feeds: Vec<String>,
+    /// Where ships come from: "aisstream" (worldwide, needs a free key) and "digitraffic"
+    /// (the northern Baltic, no key).
+    pub ship_feeds: Vec<String>,
+    /// Your free key from aisstream.io. PICKET_AISSTREAM_KEY overrides it.
+    pub aisstream_key: Option<String>,
+    /// "view": aisstream is sent a box of whole 10-degree squares around what you're looking at.
+    /// "world": it's asked for everything (more data, says nothing about where you look).
+    pub ais_area: String,
     /// Width / height of one terminal cell, if your terminal doesn't report its pixel size.
     pub cell_aspect: Option<f64>,
     /// Hide coordinates and the place name, for screenshots.
@@ -77,6 +87,9 @@ impl Default for Config {
             poll_seconds: 5.0,
             fps: 20,
             feeds: vec!["adsb.fi".into(), "adsb.lol".into()],
+            ship_feeds: vec!["aisstream".into(), "digitraffic".into()],
+            aisstream_key: None,
+            ais_area: "view".into(),
             cell_aspect: None,
             mask_position: false,
             check_updates: true,
@@ -118,8 +131,19 @@ impl Config {
         let text = format!("# picket settings. Delete this file to start over.\n\n{}", toml::to_string_pretty(self)?);
         let tmp = p.with_extension("toml.tmp");
         std::fs::write(&tmp, text)?;
+        // It can hold an API key and your position: yours to read, nobody else's.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp, &p)?;
         Ok(())
+    }
+
+    /// The aisstream key to use: the environment's, else the saved one.
+    pub fn ais_key(&self) -> Option<String> {
+        std::env::var("PICKET_AISSTREAM_KEY").ok().or_else(|| self.aisstream_key.clone()).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
     }
 
     pub fn sanitize(&mut self) {
@@ -142,6 +166,12 @@ impl Config {
         if !matches!(self.labels.as_str(), "full" | "brief" | "off") {
             self.labels = "full".into();
         }
+        if !matches!(self.ais_area.as_str(), "view" | "world") {
+            self.ais_area = "view".into();
+        }
+        if self.aisstream_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+            self.aisstream_key = None;
+        }
     }
 }
 
@@ -155,7 +185,10 @@ mod tests {
         assert_eq!(c.range_nm, 50.0);
         assert!(!c.layers.states);
         assert!(c.layers.borders, "unnamed layers keep their default");
+        assert!(c.layers.ships && c.layers.aircraft);
         assert_eq!(c.theme, "auto");
+        assert_eq!(c.ship_feeds, vec!["aisstream", "digitraffic"], "older files get the ship feeds");
+        assert_eq!(c.aisstream_key, None);
     }
 
     #[test]
@@ -173,6 +206,7 @@ mod tests {
     fn round_trips() {
         let mut c = Config::default();
         c.home = Some(Home { lat: 1.5, lon: -2.25, label: "Somewhere".into() });
+        c.aisstream_key = Some("abc123".into());
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }

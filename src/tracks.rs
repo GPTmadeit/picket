@@ -11,6 +11,26 @@ pub const COAST_LIMIT_S: f64 = 60.0;
 /// A track that stops appearing in the feed is dropped after this long.
 pub const DROP_AFTER_S: f64 = 150.0;
 const HISTORY_S: f64 = 600.0;
+/// Ships are slower and AIS coverage is patchier: a moored ship reports every three minutes and
+/// a ship between receivers can go quiet for longer. So they go stale later, dead-reckon for up
+/// to ten minutes and keep an hour of history.
+pub const SEA_STALE_S: f64 = 900.0;
+const SEA_COAST_S: f64 = 600.0;
+const SEA_HISTORY_S: f64 = 3600.0;
+
+fn classify(c: &Contact) -> TypeInfo {
+    match &c.ship {
+        Some(s) => TypeInfo { role: s.role, name: None },
+        None => milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref()),
+    }
+}
+
+fn country(c: &Contact) -> Option<&'static str> {
+    match &c.ship {
+        Some(s) => crate::naval::country_of_mmsi(s.mmsi),
+        None => milinfo::country_of(&c.hex),
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct HistPt {
@@ -41,8 +61,8 @@ pub struct Track {
 
 impl Track {
     fn new(c: Contact, now: f64) -> Track {
-        let info = milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref());
-        let country = milinfo::country_of(&c.hex);
+        let info = classify(&c);
+        let country = country(&c);
         let mut t = Track {
             c,
             info,
@@ -60,7 +80,7 @@ impl Track {
     }
 
     fn update(&mut self, c: Contact, now: f64) {
-        let reclassify = c.icao_type != self.c.icao_type || c.desc != self.c.desc || c.category != self.c.category;
+        let reclassify = c.icao_type != self.c.icao_type || c.desc != self.c.desc || c.category != self.c.category || c.ship.as_ref().map(|s| s.role) != self.c.ship.as_ref().map(|s| s.role);
         // Keep a position we already had if the new report has none, or an older one.
         let mut c = c;
         if c.pos.is_none() || c.pos_time < self.c.pos_time {
@@ -70,7 +90,7 @@ impl Track {
         }
         self.c = c;
         if reclassify {
-            self.info = milinfo::classify(self.c.icao_type.as_deref(), self.c.desc.as_deref(), self.c.category.as_deref());
+            self.info = classify(&self.c);
         }
         self.last_listed = now;
         self.record();
@@ -85,12 +105,20 @@ impl Track {
             return;
         }
         self.hist.push_back(HistPt { t, pos, alt: self.alt_ft() });
-        while self.hist.front().is_some_and(|h| t - h.t > HISTORY_S) {
+        let keep = if self.is_sea() { SEA_HISTORY_S } else { HISTORY_S };
+        while self.hist.front().is_some_and(|h| t - h.t > keep) {
             self.hist.pop_front();
         }
     }
 
+    pub fn is_sea(&self) -> bool {
+        self.c.is_sea()
+    }
+
     pub fn alt_ft(&self) -> Option<i32> {
+        if self.is_sea() {
+            return None;
+        }
         match self.c.alt {
             Some(Altitude::Feet(a)) => Some(a),
             Some(Altitude::Ground) => Some(0),
@@ -108,17 +136,47 @@ impl Track {
     }
 
     pub fn is_stale(&self, now: f64) -> bool {
-        self.pos_age(now) > COAST_LIMIT_S || self.c.pos_is_last_known
+        self.pos_age(now) > if self.is_sea() { SEA_STALE_S } else { COAST_LIMIT_S } || self.c.pos_is_last_known
     }
 
-    /// Where it probably is now: the last fix, carried forward along its track for up to a minute.
+    /// Where it probably is now: the last fix, carried forward along its track for up to a minute
+    /// (ten for a ship).
     pub fn estimate(&self, now: f64) -> Option<LatLon> {
         let p = self.c.pos?;
-        let dt = self.pos_age(now).min(COAST_LIMIT_S);
+        let (limit, min_speed) = if self.is_sea() { (SEA_COAST_S, 0.5) } else { (COAST_LIMIT_S, 1.0) };
+        let dt = self.pos_age(now).min(limit);
         match (self.c.gs, self.c.track) {
-            (Some(gs), Some(trk)) if gs > 1.0 && !self.on_ground() && !self.c.pos_is_last_known => Some(geo::destination(p, trk, gs * dt / 3600.0)),
+            (Some(gs), Some(trk)) if gs > min_speed && !self.on_ground() && !self.c.pos_is_last_known => Some(geo::destination(p, trk, gs * dt / 3600.0)),
             _ => Some(p),
         }
+    }
+
+    /// The slowest speed that's worth a velocity leader or a closest-approach estimate.
+    pub fn moving_speed(&self) -> f64 {
+        if self.is_sea() { 2.0 } else { 30.0 }
+    }
+
+    /// What the list shows in its altitude column: hundreds of feet, GND, or for a ship its state.
+    pub fn alt_column(&self) -> String {
+        if let Some(s) = &self.c.ship {
+            return crate::naval::nav_status_short(s.nav_status, self.c.gs).to_string();
+        }
+        if self.on_ground() {
+            return "GND".into();
+        }
+        self.alt_ft().map(|a| format!("{:03}", (a.max(0) + 50) / 100)).unwrap_or("---".into())
+    }
+
+    /// Altitude in words for logs and alerts; ships say what they're doing instead.
+    pub fn alt_words(&self) -> String {
+        if let Some(s) = &self.c.ship {
+            return match (s.nav_status.and_then(crate::naval::nav_status_text), self.c.gs) {
+                (Some(t), _) if s.nav_status != Some(0) => t.to_string(),
+                (_, Some(v)) => format!("{v:.0}KT"),
+                _ => "AT SEA".into(),
+            };
+        }
+        crate::app::alt_text(self.alt_ft(), self.on_ground())
     }
 
     pub fn emergency(&self) -> Option<String> {
@@ -134,6 +192,11 @@ impl Track {
         self.c.icao_type.clone().unwrap_or_else(|| self.info.role.code().to_string())
     }
 
+    /// The list's type column: the ICAO designator, or SHIP.
+    pub fn type_column(&self) -> String {
+        if self.is_sea() { "SHIP".into() } else { self.type_label() }
+    }
+
     /// Long type name: the feed's description, else ours, else the designator.
     pub fn type_name(&self) -> String {
         if let Some(d) = &self.c.desc {
@@ -147,8 +210,9 @@ impl Track {
 }
 
 /// Closest point of approach to `home` if the track holds its course: (miles, seconds from now).
-pub fn cpa(pos: LatLon, gs_kt: f64, track_deg: f64, home: LatLon) -> Option<(f64, f64)> {
-    if gs_kt < 30.0 {
+/// Anything slower than `min_kt` counts as not going anywhere.
+pub fn cpa(pos: LatLon, gs_kt: f64, track_deg: f64, home: LatLon, min_kt: f64) -> Option<(f64, f64)> {
+    if gs_kt < min_kt.max(0.1) {
         return None;
     }
     let p = geo::Projection::new(home);
@@ -220,7 +284,7 @@ mod tests {
     }
 
     fn snap(cs: Vec<Contact>) -> Snapshot {
-        Snapshot { contacts: cs, statuses: vec![], at: 0.0 }
+        Snapshot { contacts: cs, statuses: vec![], at: 0.0, covers: &[crate::feed::Domain::Air, crate::feed::Domain::Sea] }
     }
 
     #[test]
@@ -277,13 +341,52 @@ mod tests {
         let home = LatLon::new(0.0, 0.0);
         // 60 NM west, flying east at 360 kt: passes overhead in 10 minutes.
         let p = geo::destination(home, 270.0, 60.0);
-        let (d, t) = cpa(p, 360.0, 90.0, home).unwrap();
+        let (d, t) = cpa(p, 360.0, 90.0, home, 30.0).unwrap();
         assert!(d < 0.01 && (t - 600.0).abs() < 1.0, "{d} {t}");
         // 10 NM north of that line, it passes 10 NM away.
         let p2 = geo::destination(p, 0.0, 10.0);
-        let (d, _) = cpa(p2, 360.0, 90.0, home).unwrap();
+        let (d, _) = cpa(p2, 360.0, 90.0, home, 30.0).unwrap();
         assert!((d - 10.0).abs() < 0.05, "{d}");
         // Flying away: no approach.
-        assert!(cpa(p, 360.0, 270.0, home).is_none());
+        assert!(cpa(p, 360.0, 270.0, home, 30.0).is_none());
+        // A ship at 12 kt counts when ships are allowed to be slow.
+        assert!(cpa(p, 12.0, 90.0, home, 30.0).is_none());
+        assert!(cpa(p, 12.0, 90.0, home, 2.0).is_some());
+    }
+
+    fn ship(mmsi: &str, lat: f64, lon: f64, t: f64) -> Contact {
+        let mut c = contact(mmsi, lat, lon, t);
+        c.domain = crate::feed::Domain::Sea;
+        c.alt = None;
+        c.gs = Some(12.0);
+        c.ship = Some(crate::feed::ShipInfo {
+            mmsi: mmsi.parse().unwrap(),
+            role: milinfo::Role::Warship,
+            ship_type: Some(35),
+            imo: None,
+            dest: None,
+            nav_status: Some(0),
+            length_m: None,
+            beam_m: None,
+            heading: None,
+        });
+        c
+    }
+
+    #[test]
+    fn ships_go_stale_slowly_and_coast_further() {
+        let mut ts = Tracks::default();
+        ts.apply(snap(vec![ship("366999001", 0.0, 0.0, 0.0)]), 0.0);
+        let t = ts.get("366999001").unwrap();
+        assert_eq!(t.info.role, milinfo::Role::Warship);
+        assert_eq!(t.country, Some("US"), "from the MMSI");
+        assert!(!t.is_stale(300.0), "five minutes is nothing for AIS");
+        assert!(t.is_stale(SEA_STALE_S + 1.0));
+        let (d, _) = geo::range_bearing(LatLon::new(0.0, 0.0), t.estimate(3600.0).unwrap());
+        assert!((d - 2.0).abs() < 1e-6, "12 kt for the ten-minute cap is 2 NM, got {d}");
+        assert_eq!(t.alt_ft(), None);
+        assert_eq!(t.alt_column(), "U/W");
+        assert_eq!(t.type_column(), "SHIP");
+        assert_eq!(t.alt_words(), "12KT");
     }
 }

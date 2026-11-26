@@ -448,9 +448,16 @@ struct Blip {
     selected: bool,
     stale: bool,
     emergency: bool,
+    sea: bool,
     sym: char,
     line1: String,
     line2: String,
+}
+
+/// Points along a bearing, for tracks just past the edge of the scope.
+fn arrow(bearing: f64) -> &'static str {
+    const A: [&str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
+    A[((geo::norm_deg(bearing) + 22.5) / 45.0) as usize % 8]
 }
 
 fn alt_short(alt: Option<i32>, ground: bool) -> String {
@@ -528,7 +535,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         }
         if l.vectors
             && let (Some(gs), Some(trk)) = (t.c.gs, t.c.track)
-            && gs > 30.0
+            && gs > t.moving_speed()
             && !t.on_ground()
             && !t.is_stale(now)
         {
@@ -537,9 +544,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
                 line(&mut cache.vector, &g, (x, y), g.px(ve, vn), SOLID, &mut 0, true);
             }
         }
-        let ident = t.c.ident();
-        let ident: String = ident.chars().take(8).collect();
+        let ident: String = t.c.short_ident().chars().take(8).collect();
         let (line1, line2) = match app.labels {
+            LabelMode::Full if t.is_sea() => (
+                format!("{ident} {}", t.info.role.code()),
+                match t.c.gs {
+                    Some(v) if v >= 0.5 => format!("{v:.0}KT"),
+                    _ => t.alt_column(),
+                },
+            ),
             LabelMode::Full => (format!("{ident} {}", t.type_label()), format!("{}{}{:>4}", alt_short(t.alt_ft(), t.on_ground()), trend(t.c.vrate), t.c.gs.map(|s| format!("{s:.0}")).unwrap_or_default())),
             LabelMode::Brief => (ident, String::new()),
             LabelMode::Off => (String::new(), String::new()),
@@ -554,6 +567,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             selected: sel == Some(v.hex.as_str()),
             stale: t.is_stale(now),
             emergency: t.emergency().is_some(),
+            sea: t.is_sea(),
             sym: t.info.role.symbol(),
             line1,
             line2,
@@ -648,7 +662,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     tl.push((format!("MAP   {:>6}", if cache.detailed { "1:10M" } else { "1:50M" }), pal.text_dim));
     readout(buf, &mut occ, &tl, false, false);
     let shown = app.visible.len();
-    let mut tr = vec![(format!("{shown} MIL TRACKS"), pal.text_hi), (format!("{} WORLDWIDE", app.global_count), pal.text_dim)];
+    let sea_in = app.visible.iter().filter(|v| app.tracks.get(&v.hex).is_some_and(|t| t.is_sea())).count();
+    let mut tr = vec![(format!("{shown} MIL TRACKS"), pal.text_hi)];
+    if app.ships.is_some() || sea_in > 0 {
+        tr.push((format!("AIR {} · SEA {sea_in}", shown - sea_in), pal.text_dim));
+        tr.push((format!("{} AIR WORLDWIDE", app.global_count), pal.text_dim));
+    } else {
+        tr.push((format!("{} WORLDWIDE", app.global_count), pal.text_dim));
+    }
     if let Some(f) = &app.filter {
         tr.push((format!("FILTER {}", f.to_uppercase()), pal.warn));
     }
@@ -721,6 +742,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         } else {
             blip_color(pal, b.bright)
         };
+        // Ships take on the theme's info colour so they read apart from aircraft at a glance.
+        let color = if b.sea && !b.emergency { color.mix(pal.info, 0.5) } else { color };
         put(buf, area, b.col, b.row, &b.sym.to_string(), color, b.bright > 0.6 || b.selected);
         occ.mark(b.col, b.row, 1);
         if b.selected {
@@ -765,11 +788,46 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         } else {
             pal.label.mix(pal.bg, (0.75 - b.bright).max(0.0) * 0.6)
         };
+        let tag = if b.sea && !b.emergency && !b.selected { tag.mix(pal.info, 0.35) } else { tag };
         put(buf, area, x, y, &b.line1, tag, b.selected);
         occ.mark(x, y, l1 + 1);
         if two {
             put(buf, area, x, y + 1, &b.line2, if b.selected { pal.text } else { pal.text_dim }, false);
             occ.mark(x, y + 1, l2 + 1);
+        }
+    }
+
+    // The nearest tracks past the edge: a pointer on the rim with who and how far.
+    if !g.open {
+        for v in &app.beyond {
+            let Some(t) = app.tracks.get(&v.hex) else { continue };
+            let (dist, brg) = geo::range_bearing(app.center, v.pos);
+            let (s, c) = brg.to_radians().sin_cos();
+            let (x, y) = (g.cx + g.rx * 0.955 * s, g.cy - g.ry * 0.955 * c);
+            let (col, row) = ((x / 2.0) as i32, (y / 4.0) as i32);
+            if !occ.free(col, row, 1) {
+                continue;
+            }
+            let selected = sel == Some(v.hex.as_str());
+            let color = if selected { pal.text_hi } else if t.is_sea() { pal.text_dim.mix(pal.info, 0.4) } else { pal.text_dim };
+            put(buf, area, col, row, arrow(brg), color, true);
+            occ.mark(col, row, 1);
+            cache.hits.push((area.x + col.clamp(0, wi - 1) as u16, area.y + row.clamp(0, hi - 1) as u16, v.hex.clone()));
+            let ident: String = t.c.short_ident().chars().take(8).collect();
+            let label = format!("{ident} {}NM", fmt_nm(dist.round()));
+            let len = label.chars().count() as i32;
+            let spots = if s.abs() < 0.35 {
+                let below = if c > 0.0 { row + 1 } else { row - 1 };
+                [(col - len / 2, below), (col + 2, row), (col - len - 1, row)]
+            } else if s > 0.0 {
+                [(col - len - 1, row), (col - len - 1, row + 1), (col - len - 1, row - 1)]
+            } else {
+                [(col + 2, row), (col + 2, row + 1), (col + 2, row - 1)]
+            };
+            if let Some(&(lx, ly)) = spots.iter().find(|(lx, ly)| occ.free(*lx - 1, *ly, len + 2) && (g.rnorm(*lx as f64 * 2.0, *ly as f64 * 4.0 + 2.0) < 1.0) && (g.rnorm((*lx + len) as f64 * 2.0, *ly as f64 * 4.0 + 2.0) < 1.0)) {
+                put(buf, area, lx, ly, &label, if selected { pal.text_hi } else { pal.text_dim }, selected);
+                occ.mark(lx - 1, ly, len + 2);
+            }
         }
     }
 
@@ -850,6 +908,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         let (x, y) = ((wi - len) / 2, (g.cy / 4.0) as i32 + (hi / 6).max(2));
         if occ.free(x, y, len) {
             put(buf, area, x, y, text, pal.text_dim, false);
+            occ.mark(x, y, len);
+        }
+        if let Some(v) = app.beyond.first()
+            && let Some(t) = app.tracks.get(&v.hex)
+        {
+            let near = format!("NEAREST {} {} {:03.0}° {} NM", t.c.ident(), t.type_label(), v.bearing, fmt_nm(v.range.round()));
+            let len = near.chars().count() as i32;
+            let x = (wi - len) / 2;
+            if occ.free(x, y + 1, len) {
+                put(buf, area, x, y + 1, &near, pal.text_dim, false);
+            }
         }
     } else if app.snapshots == 0 && !app.demo {
         let dots = ".".repeat(((now * 2.0) as usize) % 4);

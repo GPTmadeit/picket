@@ -1,7 +1,7 @@
 //! Everything the scope knows and does between frames: tracks, view, sweep, alerts, input.
 
 use crate::config::{Config, Home};
-use crate::feed::{FeedStatus, Snapshot};
+use crate::feed::{Domain, FeedId, FeedStatus, Snapshot};
 use crate::geo::{self, LatLon, Projection};
 use crate::geocode::Place;
 use crate::mapdata::MapData;
@@ -94,6 +94,30 @@ pub struct Banner {
 pub enum InputKind {
     Goto,
     Filter,
+    AisKey,
+}
+
+/// Rough regions, for saying where the world's military traffic is when none is near you.
+pub const REGIONS: [&str; 7] = ["N AMERICA", "S AMERICA", "EUROPE", "AFRICA/MIDEAST", "ASIA", "OCEANIA", "OPEN OCEAN"];
+
+pub fn region_of(p: LatLon) -> usize {
+    let (la, lo) = (p.lat, p.lon);
+    let north_america = ((-170.0..=-50.0).contains(&lo) && la >= 7.0 && !(la < 12.5 && lo > -77.5)) || (la > 59.0 && (-75.0..=-10.0).contains(&lo));
+    if north_america {
+        0
+    } else if (-95.0..=-30.0).contains(&lo) && la < 12.5 {
+        1
+    } else if (35.0..=72.0).contains(&la) && (-25.0..=45.0).contains(&lo) {
+        2
+    } else if ((-36.0..35.0).contains(&la) && (-20.0..=63.0).contains(&lo)) || ((35.0..=42.0).contains(&la) && (35.0..=63.0).contains(&lo)) {
+        3
+    } else if la >= -11.0 && (lo > 45.0 || lo < -170.0) {
+        4
+    } else if la < 0.0 && (lo >= 110.0 || lo <= -130.0) {
+        5
+    } else {
+        6
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,8 +160,24 @@ pub struct App {
     pub follow: bool,
     pub statuses: Vec<FeedStatus>,
     pub snapshots: u64,
+    /// When the aircraft feeds last answered.
     pub last_snapshot: Option<f64>,
+    /// Military aircraft with a position, worldwide.
     pub global_count: usize,
+    /// ...and where they are, by `REGIONS`.
+    pub regions: [usize; 7],
+    /// Military ships the AIS feeds are holding.
+    pub global_sea: usize,
+    /// The nearest tracks just outside the scope (nearest first), for the edge pointers.
+    pub beyond: Vec<Vis>,
+    /// Which domains have had their first good snapshot (Domain::bit).
+    seen_domains: u8,
+    /// Ships trickle in over the first minutes of AIS; until then, close ones aren't news.
+    sea_quiet_until: f64,
+    /// What the ship thread is told: the AIS key and the view.
+    pub ships: Option<crate::ships::Shared>,
+    pushed_view: Option<(LatLon, f64)>,
+    no_key_logged: bool,
     pub log: VecDeque<LogLine>,
     pub banner: Option<Banner>,
     pub palette: Palette,
@@ -195,6 +235,14 @@ impl App {
             snapshots: 0,
             last_snapshot: None,
             global_count: 0,
+            regions: [0; 7],
+            global_sea: 0,
+            beyond: vec![],
+            seen_domains: 0,
+            sea_quiet_until: 0.0,
+            ships: None,
+            pushed_view: None,
+            no_key_logged: false,
             log: VecDeque::new(),
             banner: None,
             palette: theme::builtin("phosphor").expect("built-in theme"),
@@ -356,62 +404,126 @@ impl App {
 
     fn on_snapshot(&mut self, s: Snapshot) {
         let now = self.now;
-        let first = self.snapshots == 0;
+        let covers = s.covers.iter().fold(0u8, |m, d| m | d.bit());
         for st in &s.statuses {
+            let name = st.id.name().to_uppercase();
+            if st.id == FeedId::AisStream && st.error.as_deref() == Some(crate::ships::CONNECTING) {
+                self.store_status(st);
+                continue;
+            }
+            if st.id == FeedId::AisStream && st.error.as_deref() == Some(crate::ships::NO_KEY) {
+                if !self.no_key_logged && !self.demo {
+                    self.no_key_logged = true;
+                    self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: "SHIPS: PRESS a TO ADD AN AIS KEY".into() });
+                }
+                self.store_status(st);
+                continue;
+            }
             match self.statuses.iter_mut().find(|x| x.id == st.id) {
                 Some(have) => {
-                    if have.ok && !st.ok {
-                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {} DOWN: {}", st.id.name().to_uppercase(), st.error.clone().unwrap_or_default()) });
-                    } else if !have.ok && st.ok {
-                        self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {} BACK", st.id.name().to_uppercase()) });
+                    let was_trying = have.error.as_deref() == Some(crate::ships::CONNECTING);
+                    if (have.ok || was_trying) && !st.ok {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {name} DOWN: {}", st.error.clone().unwrap_or_default()) });
+                    } else if !have.ok && st.ok && !matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING)) {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} BACK") });
+                    } else if st.ok && !st.idle && (have.idle || matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING))) && st.id.is_sea() {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} UP") });
                     }
-                    *have = st.clone();
                 }
                 None => {
                     if !st.ok {
-                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {} DOWN: {}", st.id.name().to_uppercase(), st.error.clone().unwrap_or_default()) });
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {name} DOWN: {}", st.error.clone().unwrap_or_default()) });
                     }
-                    self.statuses.push(st.clone());
                 }
             }
+            self.store_status(st);
         }
         if s.statuses.iter().all(|st| !st.ok) && !s.statuses.is_empty() {
             self.snapshots += 1;
             return;
         }
-        self.global_count = s.contacts.iter().filter(|c| c.pos.is_some()).count();
-        self.last_snapshot = Some(s.at);
+        let first = covers & !self.seen_domains;
+        if covers & Domain::Air.bit() != 0 {
+            let mut regions = [0usize; 7];
+            for c in s.contacts.iter().filter(|c| !c.is_sea()) {
+                if let Some(p) = c.pos {
+                    regions[region_of(p)] += 1;
+                }
+            }
+            self.regions = regions;
+            self.global_count = regions.iter().sum();
+            self.last_snapshot = Some(s.at);
+        }
+        if covers & Domain::Sea.bit() != 0 {
+            self.global_sea = s.contacts.iter().filter(|c| c.is_sea() && c.pos.is_some()).count();
+            if first & Domain::Sea.bit() != 0 {
+                self.sea_quiet_until = now + 300.0;
+            }
+        }
         self.snapshots += 1;
         let changes = self.tracks.apply(s, now);
-        let mut fresh_here = 0;
+        let (mut fresh_air, mut inside_air) = (0, 0);
         for ch in changes {
             if let Change::New(hex) = ch
                 && let Some(t) = self.tracks.map.get_mut(&hex)
                 && let Some(p) = t.estimate(now)
             {
+                let dom = if t.is_sea() { Domain::Sea } else { Domain::Air };
                 let (r, b) = geo::range_bearing(self.home, p);
                 let (from_center, _) = geo::range_bearing(self.center, p);
+                // Traffic already about when the scope (or the AIS feed) comes up isn't news.
+                let quiet = first & dom.bit() != 0 || (dom == Domain::Sea && now < self.sea_quiet_until);
+                if quiet && r <= self.cfg.alert_radius_nm {
+                    t.close_alerted = true;
+                    inside_air += (dom == Domain::Air) as usize;
+                }
                 if from_center <= self.reach {
-                    fresh_here += 1;
+                    fresh_air += (dom == Domain::Air) as usize;
                     t.announced = true;
-                    if !first {
-                        let text = format!("{} {} {:03.0}°/{:.0}NM {}", t.c.ident(), t.type_label(), b, r, alt_text(t.alt_ft(), t.on_ground()));
+                    if !quiet {
+                        let text = format!("{} {} {:03.0}°/{:.0}NM {}", t.c.ident(), t.type_label(), b, r, t.alt_words());
                         self.log.push_back(LogLine { t: now, kind: EvKind::New, text });
                     }
                 }
             }
         }
-        if first {
-            let n = fresh_here;
-            self.push_log(now, EvKind::Info, format!("TRACKING {n} IN SCOPE, {} WORLDWIDE", self.global_count));
-            // Traffic already close when the scope comes up isn't news; only arrivals are.
-            let inside = self.quiet_close_alerts();
-            if inside > 0 {
-                self.push_log(now, EvKind::Info, format!("{inside} ALREADY INSIDE {} NM", crate::scope::fmt_nm(self.cfg.alert_radius_nm)));
+        if first & Domain::Air.bit() != 0 {
+            self.push_log(now, EvKind::Info, format!("AIR: {fresh_air} IN SCOPE, {} WORLDWIDE", self.global_count));
+            if fresh_air == 0 && self.global_count > 0 {
+                let here = self.regions[region_of(self.home)];
+                self.push_log(now, EvKind::Info, format!("{here} MIL AIRCRAFT UP IN {}", REGIONS[region_of(self.home)]));
+            }
+            if inside_air > 0 {
+                self.push_log(now, EvKind::Info, format!("{inside_air} ALREADY INSIDE {} NM", crate::scope::fmt_nm(self.cfg.alert_radius_nm)));
             }
         }
+        self.seen_domains |= first;
         while self.log.len() > 200 {
             self.log.pop_front();
+        }
+    }
+
+    fn store_status(&mut self, st: &FeedStatus) {
+        match self.statuses.iter_mut().find(|x| x.id == st.id) {
+            Some(have) => *have = st.clone(),
+            None => {
+                self.statuses.push(st.clone());
+                // Aircraft feeds first, then ships, whichever answered first.
+                let rank = |id: FeedId| FeedId::ALL.iter().chain(FeedId::SEA.iter()).position(|f| *f == id).unwrap_or(9);
+                self.statuses.sort_by_key(|s| rank(s.id));
+            }
+        }
+    }
+
+    /// Tells the ship thread the key and where to look.
+    pub fn push_ship_settings(&mut self) {
+        if let Some(sh) = &self.ships
+            && let Ok(mut w) = sh.lock()
+        {
+            w.key = self.cfg.ais_key();
+            w.world = self.cfg.ais_area == "world";
+            w.view = Some((self.center, self.reach));
+            self.pushed_view = w.view;
         }
     }
 
@@ -463,28 +575,59 @@ impl App {
         self.refresh_visible(now);
         self.sweep(dt, now);
         self.check_alerts();
+        if self.ships.is_some() {
+            let (c, r) = (self.center, self.reach);
+            let moved = self.pushed_view.is_none_or(|(pc, pr)| geo::range_bearing(pc, c).0 > pr * 0.05 || (pr - r).abs() > pr * 0.05);
+            if moved {
+                self.push_ship_settings();
+            }
+        }
     }
 
     fn passes_filter(&self, t: &crate::tracks::Track) -> bool {
+        let layers = &self.cfg.layers;
+        if (t.is_sea() && !layers.ships) || (!t.is_sea() && !layers.aircraft) {
+            return false;
+        }
         let Some(f) = &self.filter else { return true };
         let f = f.to_ascii_uppercase();
-        let fields = [t.c.callsign.as_deref(), t.c.reg.as_deref(), t.c.icao_type.as_deref(), t.c.desc.as_deref(), t.c.operator.as_deref(), Some(t.c.hex.as_str()), Some(t.info.role.code()), t.country];
+        let dest = t.c.ship.as_ref().and_then(|s| s.dest.as_deref());
+        let fields = [
+            t.c.callsign.as_deref(),
+            t.c.reg.as_deref(),
+            t.c.icao_type.as_deref(),
+            t.c.desc.as_deref(),
+            t.c.operator.as_deref(),
+            Some(t.c.hex.as_str()),
+            Some(t.info.role.code()),
+            t.country,
+            Some(t.c.domain.code()),
+            dest,
+        ];
         fields.iter().flatten().any(|s| s.to_ascii_uppercase().contains(&f))
     }
 
     fn refresh_visible(&mut self, now: f64) {
         let mut vis = Vec::with_capacity(self.tracks.map.len());
+        let mut out: Vec<(f64, Vis)> = vec![];
         for (hex, t) in &self.tracks.map {
             let Some(p) = t.estimate(now) else { continue };
-            let (from_center, _) = geo::range_bearing(self.center, p);
-            if from_center > self.reach * 1.001 || !self.passes_filter(t) {
+            if !self.passes_filter(t) {
                 continue;
             }
+            let (from_center, _) = geo::range_bearing(self.center, p);
             let (range, bearing) = geo::range_bearing(self.home, p);
-            vis.push(Vis { hex: hex.clone(), pos: p, range, bearing });
+            let v = Vis { hex: hex.clone(), pos: p, range, bearing };
+            if from_center > self.reach * 1.001 {
+                out.push((from_center, v));
+            } else {
+                vis.push(v);
+            }
         }
         vis.sort_by(|a, b| a.range.total_cmp(&b.range).then_with(|| a.hex.cmp(&b.hex)));
         self.visible = vis;
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.hex.cmp(&b.1.hex)));
+        self.beyond = out.into_iter().take(3).map(|(_, v)| v).collect();
     }
 
     fn sweep(&mut self, dt: f64, now: f64) {
@@ -530,7 +673,7 @@ impl App {
                         Some(_) => "NEAR",
                         None => "NEAR",
                     };
-                    fire.push((EvKind::Close, format!("{} {} {heading} {:03.0}°/{:.1}NM {}", t.c.ident(), t.type_label(), v.bearing, v.range, alt_text(t.alt_ft(), t.on_ground()))));
+                    fire.push((EvKind::Close, format!("{} {} {heading} {:03.0}°/{:.1}NM {}", t.c.ident(), t.type_label(), v.bearing, v.range, t.alt_words())));
                 } else if v.range > radius * 1.25 {
                     t.close_alerted = false;
                 }
@@ -644,6 +787,8 @@ impl App {
                     KeyCode::Char('6') => l.rings = !l.rings,
                     KeyCode::Char('7') => l.trails = !l.trails,
                     KeyCode::Char('8') => l.vectors = !l.vectors,
+                    KeyCode::Char('9') => l.aircraft = !l.aircraft,
+                    KeyCode::Char('0') => l.ships = !l.ships,
                     _ => {
                         self.overlay = Overlay::None;
                         return;
@@ -715,6 +860,7 @@ impl App {
                 self.toast(format!("SWEEP {:.1} S", self.cfg.sweep_seconds));
             }
             KeyCode::Char('g') => self.overlay = Overlay::Input { kind: InputKind::Goto, text: String::new(), error: None },
+            KeyCode::Char('a') => self.overlay = Overlay::Input { kind: InputKind::AisKey, text: String::new(), error: None },
             KeyCode::Char('/') => self.overlay = Overlay::Input { kind: InputKind::Filter, text: self.filter.clone().unwrap_or_default(), error: None },
             KeyCode::Char('o') => {
                 self.cfg.open_scope = !self.cfg.open_scope;
@@ -739,6 +885,30 @@ impl App {
 
     fn submit(&mut self, kind: InputKind, q: String) {
         match kind {
+            InputKind::AisKey => {
+                let k = q.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string();
+                let looks_wrong = !k.is_empty() && (!(16..=128).contains(&k.len()) || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+                if looks_wrong {
+                    self.set_input_error("THAT DOESN'T LOOK LIKE AN AISSTREAM KEY: LETTERS AND DIGITS, ABOUT 40 OF THEM".into());
+                    return;
+                }
+                self.cfg.aisstream_key = (!k.is_empty()).then_some(k);
+                self.dirty_config = true;
+                self.overlay = Overlay::None;
+                // Saved straight away (just the key), so it isn't lost if picket doesn't get to quit cleanly.
+                if self.tx.is_some()
+                    && let Ok(mut disk) = Config::load()
+                {
+                    disk.aisstream_key = self.cfg.aisstream_key.clone();
+                    if let Err(e) = disk.save() {
+                        self.push_log(self.now, EvKind::Warn, format!("COULDN'T SAVE THE KEY: {e}").to_uppercase());
+                    }
+                }
+                self.push_ship_settings();
+                let msg = if self.cfg.aisstream_key.is_some() { "AIS KEY SAVED: CONNECTING TO AISSTREAM.IO" } else { "AIS KEY REMOVED" };
+                self.push_log(self.now, EvKind::Info, msg.into());
+                self.toast(msg.into());
+            }
             InputKind::Filter => {
                 self.filter = (!q.is_empty()).then_some(q);
                 self.overlay = Overlay::None;
@@ -865,7 +1035,7 @@ mod tests {
     }
 
     fn snap(cs: Vec<Contact>) -> Snapshot {
-        Snapshot { contacts: cs, statuses: vec![], at: 0.0 }
+        Snapshot { contacts: cs, statuses: vec![], at: 0.0, covers: &[crate::feed::Domain::Air, crate::feed::Domain::Sea] }
     }
 
     fn key(c: KeyCode) -> Event {

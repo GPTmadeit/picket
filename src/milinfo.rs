@@ -1,5 +1,6 @@
 //! What a military contact probably is: its role from the ICAO type designator (or the feed's
 //! description and emitter category), and the country its 24-bit address was allocated to.
+//! Ships get their roles in `naval`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -13,10 +14,14 @@ pub enum Role {
     Uav,
     Utility,
     Unknown,
+    Warship,
+    CoastGuard,
+    Auxiliary,
+    Vessel,
 }
 
 impl Role {
-    pub const ALL: [Role; 10] = [
+    pub const ALL: [Role; 14] = [
         Role::Fighter,
         Role::Bomber,
         Role::Tanker,
@@ -27,7 +32,15 @@ impl Role {
         Role::Uav,
         Role::Utility,
         Role::Unknown,
+        Role::Warship,
+        Role::CoastGuard,
+        Role::Auxiliary,
+        Role::Vessel,
     ];
+
+    pub fn is_sea(self) -> bool {
+        matches!(self, Role::Warship | Role::CoastGuard | Role::Auxiliary | Role::Vessel)
+    }
 
     pub fn symbol(self) -> char {
         match self {
@@ -41,6 +54,10 @@ impl Role {
             Role::Uav => '▽',
             Role::Utility => '●',
             Role::Unknown => '○',
+            Role::Warship => '◪',
+            Role::CoastGuard => '◩',
+            Role::Auxiliary => '◨',
+            Role::Vessel => '◫',
         }
     }
 
@@ -56,6 +73,10 @@ impl Role {
             Role::Uav => "UAV",
             Role::Utility => "UTL",
             Role::Unknown => "MIL",
+            Role::Warship => "NAV",
+            Role::CoastGuard => "CGD",
+            Role::Auxiliary => "AUX",
+            Role::Vessel => "VSL",
         }
     }
 
@@ -71,6 +92,10 @@ impl Role {
             Role::Uav => "UNCREWED",
             Role::Utility => "UTILITY / VIP",
             Role::Unknown => "MILITARY",
+            Role::Warship => "NAVAL VESSEL",
+            Role::CoastGuard => "COAST GUARD",
+            Role::Auxiliary => "NAVAL AUXILIARY",
+            Role::Vessel => "MILITARY VESSEL",
         }
     }
 }
@@ -403,6 +428,16 @@ mod tests {
         assert_eq!(classify(None, Some("General Atomics MQ-9 Reaper"), None).role, Uav);
         assert_eq!(classify(None, None, None).role, Unknown);
         assert_eq!(classify(None, Some("Some business jet"), None).role, Unknown);
+    }
+
+    /// Symbols must exist in common terminal fonts (JetBrains Mono has every one of these), or
+    /// the terminal borrows a CJK glyph that may be drawn two cells wide.
+    #[test]
+    fn symbols_come_from_the_safe_set() {
+        const SAFE: &str = "■□▪▫▲△▴▵▶▷▸▹►▻▼▽▾▿◀◁◂◃◄◅◆◇◈◉◊○◌◎●◔◕◦◧◨◩◪◫◯╋";
+        for r in Role::ALL {
+            assert!(SAFE.contains(r.symbol()), "{r:?} {}", r.symbol());
+        }
     }
 
     #[test]

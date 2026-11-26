@@ -1,6 +1,6 @@
 # picket
 
-An old-school radar scope for your terminal that shows the military aircraft flying around you.
+An old-school radar scope for your terminal that shows the military aircraft and ships around you, from any country.
 
 Give it an address or coordinates and it draws a plan-position indicator in braille dots: a rotating sweep with phosphor afterglow, range rings and a bearing scale, coastlines, country borders and state lines. Military traffic lights up as the beam passes over it, with tags, history trails and velocity leaders. It's named after the radar pickets: the ships and aircraft that stood out ahead of a fleet to watch the sky.
 
@@ -8,11 +8,13 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 
 ## What it does
 
-- **Live military traffic** from two free community ADS-B networks, [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), fused into one picture. When both see the same aircraft, the fresher position wins.
+- **Live military aircraft** from two free community ADS-B networks, [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), fused into one picture. When both see the same aircraft, the fresher position wins. Every air force their databases know is included, not just the US.
+- **Military ships** from AIS: navy, coast guard and auxiliary vessels of any nation, picked out by AIS type 35 ("military operations") or a hull prefix in the name (USS, USNS, USCGC, HMCS, HMS, RFA, FGS, HNLMS, JS, INS, TCG and about forty more). Worldwide through [aisstream.io](https://aisstream.io) with a free key, and in the northern Baltic through Finland's [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/) with no key at all.
+- **Never a blank screen without a reason.** When nothing is in range, arrows on the rim point at the nearest military contacts outside it, with their distance, and the panel shows how many military aircraft are up in each part of the world.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
 - **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
 - **Zoom** from 2 NM out to 5,000 NM with smooth easing. **Pan** with the arrow keys or by dragging. **Follow** a track to keep it centred.
-- **A track card** for the selected aircraft. It shows callsign, type, registration, country of registration, operator, altitude and climb, selected altitude, speed and Mach, squawk, data source and age, range and bearing from you, closest point of approach, position in lat/lon and MGRS, and an altitude profile.
+- **A track card** for the selected aircraft. It shows callsign, type, registration, country of registration, operator, altitude and climb, selected altitude, speed and Mach, squawk, data source and age, range and bearing from you, closest point of approach, position in lat/lon and MGRS, and an altitude profile. For a ship, it shows the name, MMSI, radio call sign, flag, service, AIS ship type, navigational status, length and beam, speed, course and heading, and destination.
 - **Alerts** when traffic comes inside your alert radius (25 NM by default) or squawks 7500, 7600 or 7700. Each one gets a banner, an entry in the log and, if you want, the terminal bell.
 - **Themes:** green phosphor, amber, sonar blue and red night-ops. **omarchy** uses your current [Omarchy](https://omarchy.org) desktop theme and follows it live when you switch themes.
 - **Light on resources:** about 4% of one core at 20 fps on an old Xeon, with fewer redraws when nothing is moving.
@@ -20,6 +22,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | | |
 |---|---|
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
+
+![ships and aircraft off Norfolk, Virginia (demo traffic)](docs/ships.png)
 
 ## Install
 
@@ -51,7 +55,18 @@ picket --at "38.80, -104.70" --range 150
 picket --theme amber
 picket demo                 # invented traffic, for when the sky is quiet
 picket list                 # print what's in range and exit (add --json for scripts)
+picket ais-key KEY          # turn on ships worldwide (see below)
 ```
+
+### Ships
+
+Ships in the northern Baltic show up with no setup. For everywhere else, picket needs a free key from aisstream.io:
+
+1. Go to [aisstream.io](https://aisstream.io) and sign in with GitHub.
+2. Open **API Keys** and create one.
+3. Press `a` in the scope and paste it, or run `picket ais-key YOUR_KEY`.
+
+The key is kept only in your settings file, which picket makes readable by you alone. aisstream.io has had outages lately. If it doesn't answer, the footer shows `AIS ○`, the help screen says why, and picket keeps retrying in the background.
 
 ### Keys
 
@@ -64,9 +79,10 @@ picket list                 # print what's in range and exit (add --json for scr
 | `enter` / `f` | centre on the selected track / follow it |
 | `esc` | clear the filter, then the selection |
 | `g` | go to a new address, place or coordinates |
-| `/` | filter tracks by callsign, type, role, country, registration or operator (`K35R`, `HEL`, `GB`…) |
+| `/` | filter tracks by callsign or ship name, type, role, country, registration, operator, or `AIR` / `SEA` (`K35R`, `HEL`, `NAV`, `GB`…) |
+| `a` | enter your aisstream.io key (ships worldwide) |
 | `l` | data tags: full, brief, off |
-| `m` | map layers: coastlines, borders, states, cities, airfields, rings, trails, vectors |
+| `m` | map layers: coastlines, borders, states, cities, airfields, rings, trails, vectors, and aircraft or ships on or off |
 | `s`, `<` `>` | sweep on or off; slower or faster |
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
@@ -76,7 +92,11 @@ picket list                 # print what's in range and exit (add --json for scr
 
 ### Reading the scope
 
-A tag reads `CALLSIGN TYPE` over `ALT ↑↓ SPEED`. Altitude is in hundreds of feet, so `320` is 32,000 ft or FL320. The arrow means climbing or descending, and speed is ground speed in knots. Symbols: `◆` fighter/attack, `▼` bomber, `◈` tanker, `■` transport, `◉` ISR/AEW/patrol, `╋` helicopter or tiltrotor, `◇` trainer, `▽` drone, `●` utility/VIP, `○` unknown military. `⌂` is you and `⊕` is a military airfield.
+A tag reads `CALLSIGN TYPE` over `ALT ↑↓ SPEED`. Altitude is in hundreds of feet, so `320` is 32,000 ft or FL320. The arrow means climbing or descending, and speed is ground speed in knots. Aircraft symbols: `◆` fighter/attack, `▼` bomber, `◈` tanker, `■` transport, `◉` ISR/AEW/patrol, `╋` helicopter or tiltrotor, `◇` trainer, `▽` drone, `●` utility/VIP, `○` unknown military.
+
+A ship's tag reads `NAME ROLE` over its speed (or `MOR` moored, `ANC` at anchor). Ship symbols: `◪` navy, `◩` coast guard, `◨` naval auxiliary (USNS, RFA…), `◫` other military vessel (AIS type 35). Ships take on the theme's second colour so they stand apart from aircraft.
+
+`⌂` is you, `⊕` is a military airfield, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
 
 ## Settings
 
@@ -90,15 +110,20 @@ sweep_seconds = 4.0
 cell_aspect = 0.47      # width/height of a terminal cell, if circles look oval
 check_updates = true
 feeds = ["adsb.fi", "adsb.lol"]
+ship_feeds = ["aisstream", "digitraffic"]   # [] turns ships off
+aisstream_key = "…"     # or set PICKET_AISSTREAM_KEY
+ais_area = "view"       # "world" asks aisstream for everything (more data, says nothing about where you look)
 ```
 
 ## Where the data comes from, and what stays private
 
 - **Aircraft:** the global military lists published by [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), which are run by volunteers who feed them from their own receivers. picket asks for the whole world's military traffic and filters it on your machine, so **your location is never sent to them**.
+- **Ships, worldwide:** [aisstream.io](https://aisstream.io)'s live AIS feed. It has to be told which area to send, so picket sends a box made of whole 10-degree squares around the part of the map you're looking at (for example 30–50°N, 90–70°W around Norfolk, Virginia). That's never your position, and with `ais_area = "world"` it's nothing at all.
+- **Ships, northern Baltic:** [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/)'s open AIS feed from Fintraffic, fetched as one list for its whole area, and only while you're looking at the Baltic.
 - **Your location:** coordinates you type never leave your PC. An address or place name is looked up once on OpenStreetMap's [Nominatim](https://nominatim.org), with [Photon](https://photon.komoot.io) as a fallback. Only the result is kept, in your config file, and the header shows just the town.
 - **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name.
 
-**What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.
+**What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.
 
 ## Build from source
 
@@ -111,6 +136,6 @@ cargo build --release
 
 ## Credits
 
-Built with [ratatui](https://ratatui.rs), crossterm and ureq. Thanks to the adsb.fi and adsb.lol communities, Natural Earth, OurAirports and OpenStreetMap.
+Built with [ratatui](https://ratatui.rs), crossterm, ureq and rustls. Thanks to the adsb.fi and adsb.lol communities, aisstream.io, Natural Earth, OurAirports and OpenStreetMap. Baltic ship data: © Fintraffic / [digitraffic.fi](https://www.digitraffic.fi/en/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 MIT licensed.
