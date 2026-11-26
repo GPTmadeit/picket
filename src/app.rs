@@ -148,6 +148,8 @@ pub struct App {
     pub home_set: bool,
     /// The user picked a new AO this run (so it's worth saving).
     pub home_changed: bool,
+    /// The AIS key was set or removed in this run.
+    pub key_changed: bool,
     pub center: LatLon,
     /// Where the zoom is going; `range_shown` eases toward it.
     pub range: f64,
@@ -223,6 +225,7 @@ impl App {
             home_label: label,
             home_set: set,
             home_changed: false,
+            key_changed: false,
             center: home,
             range,
             range_shown: range,
@@ -893,6 +896,7 @@ impl App {
                     return;
                 }
                 self.cfg.aisstream_key = (!k.is_empty()).then_some(k);
+                self.key_changed = true;
                 self.dirty_config = true;
                 self.overlay = Overlay::None;
                 // Saved straight away (just the key), so it isn't lost if picket doesn't get to quit cleanly.

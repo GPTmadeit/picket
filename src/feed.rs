@@ -236,7 +236,7 @@ impl Contact {
     /// A name for tight spaces (lists, tags): a ship loses its hull prefix.
     pub fn short_ident(&self) -> String {
         match (&self.ship, &self.callsign) {
-            (Some(_), Some(n)) => crate::naval::short_name(n),
+            (Some(s), Some(n)) => crate::naval::short_name(n, s.mmsi),
             _ => self.ident(),
         }
     }

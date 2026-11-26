@@ -396,6 +396,8 @@ struct AisLink {
     last_ok: Option<f64>,
     /// Said "connecting" once, so the scope hears it before a slow handshake blocks.
     announced: bool,
+    /// ...and a snapshot carrying that has gone out, so the handshake may start.
+    announce_sent: bool,
 }
 
 impl AisLink {
@@ -416,6 +418,7 @@ impl AisLink {
             error: None,
             last_ok: None,
             announced: false,
+            announce_sent: false,
         }
     }
 
@@ -468,12 +471,16 @@ impl AisLink {
                 return;
             }
             if !self.announced {
-                // Let a snapshot go out saying so first: the handshake can take a while.
+                // Let a snapshot go out saying so first: the handshake can take half a minute.
                 self.announced = true;
+                self.announce_sent = false;
                 // Only the first attempt reads as "connecting"; after a failure the reason stays up.
                 if self.last_ok.is_none() && self.fails == 0 {
                     self.error = Some(CONNECTING.into());
                 }
+                return;
+            }
+            if !self.announce_sent {
                 return;
             }
             let ua = concat!("picket/", env!("CARGO_PKG_VERSION"));
@@ -544,9 +551,17 @@ impl AisLink {
         }
     }
 
-    /// Whether a snapshot should go out now rather than at the next two-second mark.
+    /// Whether a snapshot should go out now rather than at the next two-second mark: one is
+    /// owed before the handshake starts, since nothing goes out while it runs.
     fn wants_snapshot(&self) -> bool {
-        self.ws.is_none() && self.announced && self.error.as_deref() == Some(CONNECTING)
+        self.ws.is_none() && self.announced && !self.announce_sent
+    }
+
+    /// A snapshot with this link's status just went out.
+    fn snapshot_sent(&mut self) {
+        if self.announced {
+            self.announce_sent = true;
+        }
     }
 
     fn status(&self, count: usize) -> FeedStatus {
@@ -679,7 +694,7 @@ pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<At
                 } else {
                     std::thread::sleep(Duration::from_millis(250));
                 }
-                let urgent = use_ais && ais.wants_snapshot() && last_snap.is_some_and(|t| t.elapsed() >= Duration::from_millis(200));
+                let urgent = use_ais && ais.wants_snapshot();
                 if urgent || last_snap.is_none_or(|t| t.elapsed() >= SNAPSHOT_EVERY) {
                     last_snap = Some(Instant::now());
                     let now = crate::now();
@@ -697,6 +712,7 @@ pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<At
                     if tx.send(wrap(Snapshot { contacts, statuses, at: now, covers: &[Domain::Sea] })).is_err() {
                         break;
                     }
+                    ais.snapshot_sent();
                 }
                 if last_prune.elapsed() > Duration::from_secs(60) {
                     last_prune = Instant::now();
@@ -845,5 +861,21 @@ mod tests {
         assert!(baltic_in_view(Some((LatLon::new(60.1, 24.9), 50.0))));
         assert!(!baltic_in_view(Some((LatLon::new(36.95, -76.33), 200.0))));
         assert!(!baltic_in_view(None));
+    }
+
+    #[test]
+    fn says_connecting_before_the_handshake_blocks() {
+        // Nothing reaches the scope while a handshake runs, and aisstream.io's can take half a
+        // minute: the "connecting" snapshot has to go out first.
+        let mut link = AisLink::new();
+        let want = Wanted { key: Some("k".repeat(40)), view: Some((LatLon::new(36.95, -76.33), 100.0)), world: false };
+        let mut fleet = Fleet::default();
+        link.step(&want, &mut fleet);
+        assert_eq!(link.error.as_deref(), Some(CONNECTING));
+        assert!(link.wants_snapshot(), "a snapshot is owed before the handshake");
+        link.step(&want, &mut fleet);
+        assert!(link.ws.is_none() && link.wants_snapshot(), "no handshake until that snapshot went out");
+        link.snapshot_sent();
+        assert!(!link.wants_snapshot());
     }
 }

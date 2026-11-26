@@ -216,7 +216,11 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
         feed::spawn(feeds_of(&cfg), Duration::from_secs_f64(cfg.poll_seconds), stop.clone(), tx.clone(), Msg::Snapshot);
         let sea = ship_feeds_of(&cfg);
         if !sea.is_empty() {
+            // The key goes in before the thread starts, or its first look finds none and says so.
             let shared: ships::Shared = Default::default();
+            if let Ok(mut w) = shared.lock() {
+                *w = ships::Wanted { key: cfg.ais_key(), view: None, world: cfg.ais_area == "world" };
+            }
             ships::spawn(shared.clone(), sea, stop.clone(), tx.clone(), Msg::Snapshot);
             ship_link = Some(shared);
         }
@@ -245,6 +249,12 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     let mut keep = app.config_to_save();
     if !app.home_changed {
         keep.home = saved_home;
+    }
+    // `picket ais-key` may have set a key while this scope was open: keep that one.
+    if !app.key_changed
+        && let Ok(disk) = Config::load()
+    {
+        keep.aisstream_key = disk.aisstream_key;
     }
     if let Err(e) = keep.save() {
         eprintln!("couldn't save settings: {e:#}");
@@ -323,6 +333,11 @@ fn fetch_once(cfg: &Config) -> Result<feed::Snapshot> {
 
 /// Listens to the ship feeds for a while and returns the last word on military ships.
 fn collect_ships(cfg: &Config, home: geo::LatLon, seconds: u64) -> Option<feed::Snapshot> {
+    collect_ships_until(cfg, home, seconds, |_| false)
+}
+
+/// Like `collect_ships`, but stops early once `done` says the latest snapshot settles it.
+fn collect_ships_until(cfg: &Config, home: geo::LatLon, seconds: u64, done: impl Fn(&feed::Snapshot) -> bool) -> Option<feed::Snapshot> {
     let sea = ship_feeds_of(cfg);
     if sea.is_empty() || seconds == 0 {
         return None;
@@ -338,7 +353,13 @@ fn collect_ships(cfg: &Config, home: geo::LatLon, seconds: u64) -> Option<feed::
     let mut last = None;
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
-            Ok(s) => last = Some(s),
+            Ok(s) => {
+                let settled = done(&s);
+                last = Some(s);
+                if settled {
+                    break;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -434,6 +455,12 @@ fn list(cfg: &Config, json: bool, listen: u64) -> Result<()> {
             } else if !why.is_empty() {
                 note.push_str(&format!("; {}", why.join("; ")));
             }
+            // Say how the link went, so "no military ships" can't be mistaken for "no data".
+            for st in s.statuses.iter().filter(|st| st.ok && !st.idle) {
+                if let Some(d) = &st.detail {
+                    note.push_str(&format!("; {}: {d}", st.id.name()));
+                }
+            }
             note
         }
         None => String::new(),
@@ -521,17 +548,36 @@ fn cmd_ais_key(mut cfg: Config, key: Option<String>) -> Result<()> {
     disk.aisstream_key = Some(k.clone());
     disk.save()?;
     cfg.aisstream_key = Some(k);
-    println!("saved. Checking it with aisstream.io…");
+    println!("saved. Checking it with aisstream.io (this can take a minute when it's busy)…");
     let home = cfg.home.as_ref().map(|h| geo::LatLon::new(h.lat, h.lon)).unwrap_or(app::CONUS);
     let mut probe = cfg.clone();
     probe.ship_feeds = vec!["aisstream".into()];
-    match collect_ships(&probe, home, 20) {
+    // Done a few seconds after messages start (so some ships get named), 20 s into a quiet
+    // connection, or as soon as the key is refused.
+    let (up_since, flowing_since) = (std::cell::Cell::new(None::<Instant>), std::cell::Cell::new(None::<Instant>));
+    let held = |c: &std::cell::Cell<Option<Instant>>| {
+        let t = c.get().unwrap_or_else(Instant::now);
+        c.set(Some(t));
+        t.elapsed()
+    };
+    let settled = |s: &feed::Snapshot| {
+        let Some(st) = s.statuses.iter().find(|st| st.id == FeedId::AisStream) else { return false };
+        if st.ok {
+            return (st.last_ok.is_some() && held(&flowing_since) >= Duration::from_secs(8)) || held(&up_since) >= Duration::from_secs(20);
+        }
+        st.error.as_deref().is_some_and(|e| e.contains("closed the connection") || e.contains("refused"))
+    };
+    match collect_ships_until(&probe, home, 100, settled) {
         Some(s) => match s.statuses.iter().find(|st| st.id == FeedId::AisStream) {
-            Some(st) if st.ok => println!("connected: {}", st.detail.clone().unwrap_or_else(|| "receiving".into())),
-            Some(st) if st.error.as_deref() == Some(ships::CONNECTING) => {
-                println!("aisstream.io hasn't answered yet. It has outages now and then; picket keeps trying in the background.")
+            Some(st) if st.ok => {
+                println!("connected: {}", st.detail.clone().unwrap_or_else(|| "receiving".into()));
+                let n = s.contacts.len();
+                println!("{n} military ship{} heard so far. Run `picket` to see them, or `picket list`.", if n == 1 { "" } else { "s" });
             }
-            Some(st) => println!("not connected: {}. picket keeps trying in the background.", st.error.clone().unwrap_or_else(|| "no reply".into())),
+            Some(st) if st.error.as_deref() == Some(ships::CONNECTING) => {
+                println!("aisstream.io hasn't answered yet. It has outages now and then; the key is saved, and picket keeps trying whenever it runs.")
+            }
+            Some(st) => println!("not connected: {}. The key is saved, and picket keeps trying whenever it runs.", st.error.clone().unwrap_or_else(|| "no reply".into())),
             None => println!("no answer from aisstream.io yet"),
         },
         None => println!("no answer from aisstream.io yet"),

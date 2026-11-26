@@ -119,6 +119,9 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// How long the TLS handshake and the upgrade reply may each take.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl Client {
     /// Connects and upgrades. `read_timeout` is how long `read` waits before returning `None`.
     pub fn connect(url: &str, user_agent: &str, read_timeout: Duration) -> Result<Client> {
@@ -141,9 +144,10 @@ impl Client {
             (None, None) => bail!("{} has no addresses", u.host),
         };
         tcp.set_nodelay(true).ok();
-        // A healthy server answers the upgrade in well under a second.
-        tcp.set_read_timeout(Some(Duration::from_secs(12)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(12)))?;
+        // A healthy server answers the upgrade in well under a second, but aisstream.io has been
+        // taking 10 to 30 seconds when busy (Nov 2026), so give it a good while.
+        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let handle = tcp.try_clone()?;
         let mut io: Box<dyn Io> = if u.tls {
             let name = rustls::pki_types::ServerName::try_from(u.host.clone()).context("bad host name")?;

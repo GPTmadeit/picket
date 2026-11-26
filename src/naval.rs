@@ -36,11 +36,25 @@ const PREFIXES: &[Prefix] = &[
     Prefix { p: "USCGC", role: Role::CoastGuard, service: "US COAST GUARD", mids: &[] },
     Prefix { p: "USCG", role: Role::CoastGuard, service: "US COAST GUARD", mids: &[] },
     Prefix { p: "US COAST GUARD", role: Role::CoastGuard, service: "US COAST GUARD", mids: US },
+    // The Coast Guard's own AIS guide has cutters broadcast "CG <NAME>" ("CG POLAR STAR").
+    Prefix { p: "CG", role: Role::CoastGuard, service: "US COAST GUARD", mids: US },
+    Prefix { p: "CGC", role: Role::CoastGuard, service: "US COAST GUARD", mids: US },
+    Prefix { p: "COAST GUARD", role: Role::CoastGuard, service: "US COAST GUARD", mids: US },
     Prefix { p: "US NAVY", role: Role::Warship, service: "US NAVY", mids: US },
+    Prefix { p: "USN", role: Role::Warship, service: "US NAVY", mids: US },
+    // Pre-commissioning units: new ships on trials before they're commissioned ("PCU ...").
+    Prefix { p: "PCU", role: Role::Warship, service: "US NAVY", mids: US },
     Prefix { p: "USAV", role: Role::Auxiliary, service: "US ARMY", mids: &[] },
+    Prefix { p: "US ARMY", role: Role::Auxiliary, service: "US ARMY", mids: US },
+    // What US Navy ships often call themselves when they'd rather not say ("U.S. GOV VESSEL").
+    Prefix { p: "U S GOV VESSEL", role: Role::Vessel, service: "US GOVERNMENT", mids: US },
+    Prefix { p: "US GOV VESSEL", role: Role::Vessel, service: "US GOVERNMENT", mids: US },
     Prefix { p: "HMCS", role: Role::Warship, service: "ROYAL CANADIAN NAVY", mids: &[] },
     Prefix { p: "NCSM", role: Role::Warship, service: "ROYAL CANADIAN NAVY", mids: &[] },
     Prefix { p: "CFAV", role: Role::Auxiliary, service: "CANADIAN FORCES AUXILIARY", mids: &[] },
+    // Part of National Defence since September 2025 (still a civilian agency).
+    Prefix { p: "CCGS", role: Role::CoastGuard, service: "CANADIAN COAST GUARD", mids: &[] },
+    Prefix { p: "NGCC", role: Role::CoastGuard, service: "CANADIAN COAST GUARD", mids: &[] },
     Prefix { p: "HMS", role: Role::Warship, service: "SWEDISH NAVY", mids: SE },
     Prefix { p: "HMS", role: Role::Warship, service: "ROYAL NAVY", mids: &[] },
     Prefix { p: "RFA", role: Role::Auxiliary, service: "ROYAL FLEET AUXILIARY", mids: GB },
@@ -54,6 +68,8 @@ const PREFIXES: &[Prefix] = &[
     Prefix { p: "KNM", role: Role::Warship, service: "ROYAL NORWEGIAN NAVY", mids: NO },
     Prefix { p: "KV", role: Role::CoastGuard, service: "NORWEGIAN COAST GUARD", mids: NO },
     Prefix { p: "HDMS", role: Role::Warship, service: "ROYAL DANISH NAVY", mids: &[] },
+    Prefix { p: "MHV", role: Role::Warship, service: "DANISH NAVAL HOME GUARD", mids: &[219, 220] },
+    Prefix { p: "LE", role: Role::Warship, service: "IRISH NAVAL SERVICE", mids: &[250] },
     Prefix { p: "HSWMS", role: Role::Warship, service: "SWEDISH NAVY", mids: &[] },
     Prefix { p: "FGS", role: Role::Warship, service: "GERMAN NAVY", mids: &[] },
     Prefix { p: "FS", role: Role::Warship, service: "FRENCH NAVY", mids: FR },
@@ -114,12 +130,15 @@ pub fn mid(mmsi: u32) -> Option<u16> {
 }
 
 /// The name without its hull prefix, for tight spaces where the role already says navy or
-/// coast guard: "USCGC TAHOMA" -> "TAHOMA". Names that are nothing but a prefix stay whole.
-pub fn short_name(name: &str) -> String {
+/// coast guard: "USCGC TAHOMA" -> "TAHOMA". Names that are nothing but a prefix stay whole, and
+/// so do prefixes under the wrong flag ("LE TRIOMPHANT" is French, not Irish).
+pub fn short_name(name: &str, mmsi: u32) -> String {
     let n = normalize_name(name);
+    let flag = mid(mmsi);
     for p in PREFIXES {
         if let Some(rest) = n.strip_prefix(p.p).and_then(|r| r.strip_prefix(' '))
             && !rest.is_empty()
+            && (p.mids.is_empty() || flag.is_some_and(|m| p.mids.contains(&m)))
         {
             return rest.to_string();
         }
@@ -144,8 +163,14 @@ pub fn classify(name: Option<&str>, ship_type: Option<u8>, mmsi: u32) -> Option<
                 return Some(Naval { role: p.role, service: Some(p.service) });
             }
         }
-        if n.split(' ').any(|w| w == "WARSHIP") {
+        let words: Vec<&str> = n.split(' ').collect();
+        // "GERMAN WARSHIP F261", "NATO WARSHIP"; "SP NAVY P-45" (but not "SPIRIT OF NAVY PIER").
+        if words.contains(&"WARSHIP") || words.iter().take(2).any(|w| *w == "NAVY") {
             return Some(Naval { role: Role::Warship, service: None });
+        }
+        // "SWE COAST GUARD 031".
+        if words.windows(2).any(|w| w == ["COAST", "GUARD"]) {
+            return Some(Naval { role: Role::CoastGuard, service: None });
         }
     }
     if ship_type == Some(35) {
@@ -290,10 +315,37 @@ mod tests {
 
     #[test]
     fn short_names_drop_the_hull_prefix() {
-        assert_eq!(short_name("USCGC TAHOMA"), "TAHOMA");
-        assert_eq!(short_name("Zr.Ms. Tromp"), "TROMP");
-        assert_eq!(short_name("GREY 77"), "GREY 77");
-        assert_eq!(short_name("USS"), "USS");
+        assert_eq!(short_name("USCGC TAHOMA", 366999000), "TAHOMA");
+        assert_eq!(short_name("Zr.Ms. Tromp", 244000000), "TROMP");
+        assert_eq!(short_name("GREY 77", 338000000), "GREY 77");
+        assert_eq!(short_name("USS", 368000000), "USS");
+        assert_eq!(short_name("CG POLAR STAR", 367255000), "POLAR STAR");
+        assert_eq!(short_name("LE JAMES JOYCE", 250003146), "JAMES JOYCE");
+        assert_eq!(short_name("LE TRIOMPHANT", 227000000), "LE TRIOMPHANT", "a French name, not the Irish prefix");
+    }
+
+    #[test]
+    fn names_heard_on_aisstream() {
+        // Broadcast names and flags from a capture of the live feed (November 2026).
+        let c = |n: &str, t: Option<u8>, m: u32| classify(Some(n), t, m);
+        let cg = |n: &str, t: Option<u8>, m: u32| c(n, t, m).map(|x| (x.role, x.service));
+        assert_eq!(cg("CG POLAR STAR", Some(55), 367255000), Some((Role::CoastGuard, Some("US COAST GUARD"))));
+        assert_eq!(cg("CG MARGARET NORVELL", Some(55), 338926405), Some((Role::CoastGuard, Some("US COAST GUARD"))));
+        assert_eq!(cg("CGC BUCKTHORN", Some(99), 366999529), Some((Role::CoastGuard, Some("US COAST GUARD"))));
+        assert_eq!(cg("CCGS ATLANTIC RAVEN", None, 316014070), Some((Role::CoastGuard, Some("CANADIAN COAST GUARD"))));
+        assert_eq!(cg("U.S. GOV VESSEL", None, 303829122), Some((Role::Vessel, Some("US GOVERNMENT"))));
+        assert_eq!(cg("PCU JOHN BASILONE", None, 368000000), Some((Role::Warship, Some("US NAVY"))));
+        assert_eq!(cg("LE JAMES JOYCE", Some(35), 250003146), Some((Role::Warship, Some("IRISH NAVAL SERVICE"))));
+        assert_eq!(cg("MHV 815 KUREREN", Some(35), 219000551), Some((Role::Warship, Some("DANISH NAVAL HOME GUARD"))));
+        assert_eq!(cg("SP NAVY P-45", None, 224062000), Some((Role::Warship, None)));
+        assert_eq!(cg("NATO WARSHIP", None, 220191000), Some((Role::Warship, None)));
+        assert_eq!(cg("SWE COAST GUARD 031", None, 266333000), Some((Role::CoastGuard, None)));
+        // Look-alikes that aren't.
+        assert!(c("CG FORCE 1", None, 235000000).is_none(), "CG only means the Coast Guard under a US flag");
+        assert!(c("SPIRIT OF NAVY PIER", None, 367350360).is_none(), "a Chicago tour boat");
+        assert!(c("ALGOMA GUARDIAN", Some(70), 316018031).is_none());
+        assert!(c("ARMADA 78 03", Some(70), 563175900).is_none(), "a cargo line, not a navy");
+        assert!(c("LE HERVE", None, 316038757).is_none(), "LE is only Irish");
     }
 
     #[test]

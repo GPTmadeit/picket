@@ -9,7 +9,7 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 ## What it does
 
 - **Live military aircraft** from two free community ADS-B networks, [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), fused into one picture. When both see the same aircraft, the fresher position wins. Every air force their databases know is included, not just the US.
-- **Military ships** from AIS: navy, coast guard and auxiliary vessels of any nation, picked out by AIS type 35 ("military operations") or a hull prefix in the name (USS, USNS, USCGC, HMCS, HMS, RFA, FGS, HNLMS, JS, INS, TCG and about forty more). Worldwide through [aisstream.io](https://aisstream.io) with a free key, and in the northern Baltic through Finland's [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/) with no key at all.
+- **Military ships** from AIS: navy, coast guard and auxiliary vessels of any nation, picked out by AIS type 35 ("military operations"), a hull prefix in the name (USS, USNS, USCGC or CG, HMCS, CCGS, HMS, RFA, FGS, HNLMS, JS, INS, TCG and about fifty more), or a name that says so ("GERMAN WARSHIP F261", "SWE COAST GUARD 031"). Worldwide through [aisstream.io](https://aisstream.io) with a free key, and in the northern Baltic through Finland's [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/) with no key at all.
 - **Never a blank screen without a reason.** When nothing is in range, arrows on the rim point at the nearest military contacts outside it, with their distance, and the panel shows how many military aircraft are up in each part of the world.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
 - **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
@@ -66,7 +66,9 @@ Ships in the northern Baltic show up with no setup. For everywhere else, picket 
 2. Open **API Keys** and create one.
 3. Press `a` in the scope and paste it, or run `picket ais-key YOUR_KEY`.
 
-The key is kept only in your settings file, which picket makes readable by you alone. aisstream.io has had outages lately. If it doesn't answer, the footer shows `AIS ○`, the help screen says why, and picket keeps retrying in the background.
+The key is kept only in your settings file, which picket makes readable by you alone. aisstream.io can be slow: when it's busy, the connection takes up to half a minute and the footer shows `AIS ◌` meanwhile. If it doesn't answer at all, the footer shows `AIS ○`, the help screen says why, and picket keeps retrying in the background.
+
+aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect harbours and busy coasts to be well covered and open sea hardly at all. Many navy ships also sail with AIS off. Coast Guard cutters, auxiliaries and ships in port are what you'll see most.
 
 ### Keys
 
