@@ -11,6 +11,9 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 - **Live military aircraft** from two free community ADS-B networks, [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), fused into one picture. When both see the same aircraft, the fresher position wins. Every air force their databases know is included, not just the US.
 - **Military ships** from AIS: navy, coast guard and auxiliary vessels of any nation, picked out by AIS type 35 ("military operations"), a hull prefix in the name (USS, USNS, USCGC or CG, HMCS, CCGS, HMS, RFA, FGS, HNLMS, JS, INS, TCG and about fifty more), or a name that says so ("GERMAN WARSHIP F261", "SWE COAST GUARD 031"). Worldwide through [aisstream.io](https://aisstream.io) with a free key, and in the northern Baltic through Finland's [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/) with no key at all.
 - **Never a blank screen without a reason.** When nothing is in range, arrows on the rim point at the nearest military contacts outside it, with their distance, and the panel shows how many military aircraft are up in each part of the world.
+- **Most notable, ranked.** Press `e` for the most notable military aircraft and ships up right now anywhere in the world, and the most notable ones that came near you in the last day. Emergencies rank first, then rare and strategic aircraft (E-4B Nightwatch, Air Force One and Special Air Mission flights, E-6B TACAMO, B-2, B-52, RC-135, U-2, RQ-4, AWACS, Tu-95 and Tu-160), then role, with a bonus for coming close. Rare aircraft get their own `RARE` alert when they come into view.
+- **A sightings log.** Everything that comes within 150 NM of you is logged on your PC, with when, how close and how high. `picket log` shows what passed by while you weren't looking.
+- **`picket watch`** keeps watch without the screen. It logs sightings and sends a desktop notification for traffic near you, emergency squawks and rare aircraft. On Linux, `picket watch --install` runs it in the background whenever you're logged in.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
 - **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
 - **Zoom** from 2 NM out to 5,000 NM with smooth easing. **Pan** with the arrow keys or by dragging. **Follow** a track to keep it centred.
@@ -22,6 +25,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | | |
 |---|---|
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
+
+![the most notable view (demo traffic)](docs/notable.png)
 
 ![ships and aircraft off Norfolk, Virginia (demo traffic)](docs/ships.png)
 
@@ -55,6 +60,9 @@ picket --at "38.80, -104.70" --range 150
 picket --theme amber
 picket demo                 # invented traffic, for when the sky is quiet
 picket list                 # print what's in range and exit (add --json for scripts)
+picket log                  # what came within range in the last 24 h (--top: most notable first, --hours 168: a week)
+picket watch                # no screen: log sightings and pop up alerts (--all: every new contact)
+picket watch --install      # Linux: run that in the background whenever you're logged in (--uninstall removes it)
 picket ais-key KEY          # turn on ships worldwide (see below)
 ```
 
@@ -88,6 +96,7 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 | `s`, `<` `>` | sweep on or off; slower or faster |
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
+| `e` | most notable: the top contacts up now worldwide, and today's top sightings near you |
 | `b` / `p` / `P` | alert bell / side panel / mask your position (for screenshots) |
 | `?` | help, symbol legend and feed health |
 | `q` | quit (zoom, theme and layers are saved) |
@@ -115,6 +124,9 @@ feeds = ["adsb.fi", "adsb.lol"]
 ship_feeds = ["aisstream", "digitraffic"]   # [] turns ships off
 aisstream_key = "…"     # or set PICKET_AISSTREAM_KEY
 ais_area = "view"       # "world" asks aisstream for everything (more data, says nothing about where you look)
+log_radius_nm = 150     # sightings log radius; 0 turns the log off
+notable_alerts = true   # RARE alerts for strategic and VIP aircraft
+notify = true           # picket watch: desktop notifications (notify-send on Linux, Notification Center on macOS)
 ```
 
 ## Where the data comes from, and what stays private
@@ -123,6 +135,7 @@ ais_area = "view"       # "world" asks aisstream for everything (more data, says
 - **Ships, worldwide:** [aisstream.io](https://aisstream.io)'s live AIS feed. It has to be told which area to send, so picket sends a box made of whole 10-degree squares around the part of the map you're looking at (for example 30–50°N, 90–70°W around Norfolk, Virginia). That's never your position, and with `ais_area = "world"` it's nothing at all.
 - **Ships, northern Baltic:** [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/)'s open AIS feed from Fintraffic, fetched as one list for its whole area, and only while you're looking at the Baltic.
 - **Your location:** coordinates you type never leave your PC. An address or place name is looked up once on OpenStreetMap's [Nominatim](https://nominatim.org), with [Photon](https://photon.komoot.io) as a fallback. Only the result is kept, in your config file, and the header shows just the town.
+- **Sightings log:** kept only on your PC, in `~/.local/state/picket/sightings.jsonl` (readable by you alone). It stores each contact's closest range and bearing from you, never your position, and drops entries after 30 days.
 - **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name.
 
 **What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.

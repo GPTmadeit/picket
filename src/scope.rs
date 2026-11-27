@@ -933,7 +933,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         let x = ((wi - len) / 2).max(0);
         let (fg, bg) = match bn.kind {
             crate::app::EvKind::Emergency => (pal.bg, if blink { pal.alert } else { pal.warn }),
-            crate::app::EvKind::Close | crate::app::EvKind::New => (pal.bg, pal.warn),
+            crate::app::EvKind::Close | crate::app::EvKind::New | crate::app::EvKind::Notable => (pal.bg, pal.warn),
             _ => (pal.bg, pal.accent),
         };
         put_bg(buf, area, x, 1.min(hi - 1), &text, fg, bg);

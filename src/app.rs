@@ -61,6 +61,7 @@ pub enum EvKind {
     Lost,
     Close,
     Emergency,
+    Notable,
     Info,
     Warn,
 }
@@ -72,6 +73,7 @@ impl EvKind {
             EvKind::Lost => "LOST",
             EvKind::Close => "NEAR",
             EvKind::Emergency => "EMRG",
+            EvKind::Notable => "RARE",
             EvKind::Info => "INFO",
             EvKind::Warn => "WARN",
         }
@@ -127,6 +129,17 @@ pub enum Overlay {
     Layers,
     Input { kind: InputKind, text: String, error: Option<String> },
     Intro { start: f64 },
+    /// The most notable contacts up now, and the day's most notable sightings.
+    Notable { since: f64 },
+}
+
+/// One row of the "most notable up now" ranking.
+#[derive(Clone, Debug)]
+pub struct Top {
+    pub hex: String,
+    pub score: u32,
+    pub range: f64,
+    pub bearing: f64,
 }
 
 /// A track inside the scope this frame.
@@ -207,6 +220,14 @@ pub struct App {
     expire_check: f64,
     pub dirty_config: bool,
     tx: Option<Sender<Msg>>,
+    /// Everything that came within `log_radius_nm` of home.
+    pub recorder: crate::sightings::Recorder,
+    /// The most notable contacts worldwide, best first.
+    pub top: Vec<Top>,
+    /// Alerts and new contacts, for `picket watch` to pass on. Only filled when `headless`.
+    pub outbox: Vec<(EvKind, String)>,
+    pub headless: bool,
+    rank_check: f64,
 }
 
 pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
@@ -273,6 +294,11 @@ impl App {
             expire_check: now,
             dirty_config: false,
             tx,
+            recorder: crate::sightings::Recorder::new(cfg.log_radius_nm, !demo),
+            top: vec![],
+            outbox: vec![],
+            headless: false,
+            rank_check: 0.0,
             cfg,
         };
         let t = app.cfg.theme.clone();
@@ -340,6 +366,9 @@ impl App {
 
     fn alert(&mut self, kind: EvKind, text: String) {
         let now = self.now;
+        if self.headless {
+            self.outbox.push((kind, text.clone()));
+        }
         self.push_log(now, kind, text.clone());
         self.banner = Some(Banner { text, kind, until: now + if kind == EvKind::Emergency { 15.0 } else { 8.0 } });
         if self.cfg.bell {
@@ -391,6 +420,7 @@ impl App {
         self.cfg.home = Some(Home { lat: pos.lat, lon: pos.lon, label });
         self.dirty_config = true;
         self.quiet_close_alerts();
+        self.recorder.close_all();
     }
 
     /// Marks traffic already inside the alert radius as announced. Returns how many there are.
@@ -485,6 +515,9 @@ impl App {
                     t.announced = true;
                     if !quiet {
                         let text = format!("{} {} {:03.0}°/{:.0}NM {}", t.c.ident(), t.type_label(), b, r, t.alt_words());
+                        if self.headless {
+                            self.outbox.push((EvKind::New, text.clone()));
+                        }
                         self.log.push_back(LogLine { t: now, kind: EvKind::New, text });
                     }
                 }
@@ -564,6 +597,10 @@ impl App {
                 }
             }
         }
+        if now - self.rank_check > 2.0 {
+            self.rank_check = now;
+            self.rank_and_record(now);
+        }
         if self.banner.as_ref().is_some_and(|b| now > b.until) {
             self.banner = None;
         }
@@ -585,6 +622,29 @@ impl App {
                 self.push_ship_settings();
             }
         }
+    }
+
+    /// Ranks every track worldwide and notes the ones near home in the sightings log.
+    fn rank_and_record(&mut self, now: f64) {
+        let mut top = Vec::with_capacity(self.tracks.map.len());
+        let radius = self.cfg.log_radius_nm.max(self.cfg.alert_radius_nm);
+        for (hex, t) in &self.tracks.map {
+            let Some(p) = t.estimate(now) else { continue };
+            let (range, bearing) = geo::range_bearing(self.home, p);
+            if self.home_set && !t.is_stale(now) {
+                self.recorder.observe(t, self.home, p, now);
+            }
+            top.push(Top { hex: hex.clone(), score: crate::rank::track_score(t, range, radius), range, bearing });
+        }
+        top.sort_by(|a, b| b.score.cmp(&a.score).then(a.range.total_cmp(&b.range)));
+        top.truncate(30);
+        self.top = top;
+        self.recorder.tick(now);
+    }
+
+    /// Writes out the sightings still in progress (on quit).
+    pub fn finish(&mut self) {
+        self.recorder.close_all();
     }
 
     fn passes_filter(&self, t: &crate::tracks::Track) -> bool {
@@ -668,6 +728,14 @@ impl App {
             } else {
                 t.emergency_alerted = false;
             }
+            if let Some(n) = t.notable
+                && !t.notable_alerted
+                && self.cfg.notable_alerts
+                && !t.is_stale(self.now)
+            {
+                t.notable_alerted = true;
+                fire.push((EvKind::Notable, format!("{n} {} {:03.0}°/{:.0}NM {}", t.c.ident(), v.bearing, v.range, t.alt_words())));
+            }
             if radius > 0.0 && self.home_set {
                 if v.range <= radius && !t.close_alerted && !t.is_stale(self.now) {
                     t.close_alerted = true;
@@ -748,7 +816,7 @@ impl App {
             return;
         }
         match self.overlay.clone() {
-            Overlay::Intro { .. } | Overlay::Help => {
+            Overlay::Intro { .. } | Overlay::Help | Overlay::Notable { .. } => {
                 self.overlay = Overlay::None;
                 return;
             }
@@ -882,6 +950,7 @@ impl App {
                 self.toast(if self.cfg.mask_position { "POSITION MASKED".into() } else { "POSITION SHOWN".into() });
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.overlay = Overlay::Help,
+            KeyCode::Char('e') => self.overlay = Overlay::Notable { since: self.now - 86400.0 },
             _ => {}
         }
     }

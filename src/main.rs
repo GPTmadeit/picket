@@ -11,12 +11,15 @@ mod mapdata;
 mod mgrs;
 mod milinfo;
 mod naval;
+mod rank;
 mod scope;
 mod ships;
+mod sightings;
 mod theme;
 mod tracks;
 mod ui;
 mod update;
+mod watch;
 mod ws;
 
 use anyhow::{Context, Result, bail};
@@ -67,6 +70,32 @@ enum Cmd {
         #[arg(long, default_value_t = 20, value_name = "S")]
         listen: u64,
     },
+    /// Run without the screen: log sightings and announce alerts (desktop notifications too)
+    Watch {
+        /// Also announce every new contact in range, not just alerts
+        #[arg(long)]
+        all: bool,
+        /// Print only, no desktop notifications
+        #[arg(long)]
+        no_notify: bool,
+        /// Linux: install and start it as a systemd user service that runs whenever you're logged in
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Linux: stop and remove that service
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Show what came within range: the sightings log kept by the scope and `picket watch`
+    Log {
+        /// How far back to look
+        #[arg(long, default_value_t = 24.0, value_name = "H")]
+        hours: f64,
+        /// Most notable first instead of newest first
+        #[arg(long)]
+        top: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Save your free aisstream.io key, which turns on ships worldwide (no key: show how to get one)
     AisKey {
         /// The key; "none" removes the saved one
@@ -92,7 +121,7 @@ enum Cmd {
         /// Select the nth track in range
         #[arg(long)]
         select: Option<usize>,
-        /// Show an overlay: help, layers, goto, intro
+        /// Show an overlay: help, layers, goto, intro, notable
         #[arg(long)]
         overlay: Option<String>,
         /// Physical width/height of one dot
@@ -157,6 +186,17 @@ fn main() -> Result<()> {
         Some(Cmd::Demo) => run(cfg, true, intro),
         Some(Cmd::List { json, listen }) => list(&cfg, json, listen),
         Some(Cmd::AisKey { key }) => cmd_ais_key(cfg, key),
+        Some(Cmd::Watch { all, no_notify, install, uninstall }) => {
+            if install {
+                watch::install(&cfg)
+            } else if uninstall {
+                watch::uninstall()
+            } else {
+                cfg.notify &= !no_notify;
+                watch::run(cfg, all)
+            }
+        }
+        Some(Cmd::Log { hours, top, json }) => watch::log(&cfg, hours.max(0.1), top, json),
         Some(Cmd::Update { check }) => cmd_update(check),
         Some(Cmd::Render { size, seconds, live, select, overlay, aspect, open, bench, out }) => {
             cfg.open_scope = open;
@@ -233,6 +273,9 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
             }
         });
     }
+    if !demo {
+        sightings::compact(now());
+    }
     let aspect = dot_aspect(&cfg);
     let mut app = App::new(cfg, map, demo, now(), Some(tx));
     app.dot_aspect = aspect;
@@ -245,6 +288,7 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     let mut term = start_terminal().context("starting the terminal UI")?;
     let result = event_loop(&mut term, &mut app, rx);
     stop_terminal();
+    app.finish();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut keep = app.config_to_save();
     if !app.home_changed {
@@ -466,6 +510,22 @@ fn list(cfg: &Config, json: bool, listen: u64) -> Result<()> {
         None => String::new(),
     };
     println!("{air_n} military aircraft within {} NM of {} ({world} worldwide){sea_note}", scope::fmt_nm(cfg.range_nm), h.label);
+    let mut best: Vec<(u32, &str, &feed::Contact, f64)> = outside
+        .iter()
+        .chain(rows.iter())
+        .filter_map(|(r, _, c)| {
+            if c.is_sea() {
+                return None;
+            }
+            let n = milinfo::notable(c.icao_type.as_deref(), c.callsign.as_deref(), &c.hex)?;
+            Some((rank::notable_weight(n), n, *c, *r))
+        })
+        .collect();
+    best.sort_by(|a, b| b.0.cmp(&a.0).then(a.3.total_cmp(&b.3)));
+    if !best.is_empty() {
+        let parts: Vec<String> = best.iter().take(5).map(|(_, n, c, r)| format!("{n} {} {:.0} NM", c.ident(), r)).collect();
+        println!("notable up now: {}", parts.join(" · "));
+    }
     if rows.is_empty() {
         if let Some((r, b, c)) = outside.first() {
             let what = c.icao_type.clone().unwrap_or_else(|| role_of(c).code().into());
@@ -594,6 +654,7 @@ fn cmd_update(check_only: bool) -> Result<()> {
             println!("downloading picket {}…", u.version);
             update::install(&u)?;
             println!("updated to {} (was {current})", u.version);
+            watch::restart_service_if_installed();
         }
     }
     Ok(())
@@ -644,6 +705,7 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
     let map = mapdata::load()?;
     let start = if live { now() } else { 1_800_000_000.0 };
     let mut app = App::new(cfg.clone(), map, !live, start, None);
+    app.recorder.write = false;
     app.dot_aspect = aspect;
     let fps = 20.0;
     let mut t = start;
@@ -701,6 +763,7 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
         Some("layers") => app::Overlay::Layers,
         Some("goto") => app::Overlay::Input { kind: app::InputKind::Goto, text: "Colorado Springs".into(), error: None },
         Some("intro") => app::Overlay::Intro { start: t - 2.2 },
+        Some("notable") => app::Overlay::Notable { since: t - 86400.0 },
         _ => app::Overlay::None,
     };
     buf.reset();

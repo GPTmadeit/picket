@@ -25,6 +25,10 @@ fn classify(c: &Contact) -> TypeInfo {
     }
 }
 
+fn notable(c: &Contact) -> Option<&'static str> {
+    if c.is_sea() { None } else { milinfo::notable(c.icao_type.as_deref(), c.callsign.as_deref(), &c.hex) }
+}
+
 fn country(c: &Contact) -> Option<&'static str> {
     match &c.ship {
         Some(s) => crate::naval::country_of_mmsi(s.mmsi),
@@ -49,6 +53,9 @@ pub struct Track {
     pub c: Contact,
     pub info: TypeInfo,
     pub country: Option<&'static str>,
+    /// A rare, strategic or VIP aircraft (`milinfo::notable`).
+    pub notable: Option<&'static str>,
+    pub notable_alerted: bool,
     pub hist: VecDeque<HistPt>,
     pub first_seen: f64,
     /// When the track last appeared in a feed snapshot.
@@ -63,10 +70,13 @@ impl Track {
     fn new(c: Contact, now: f64) -> Track {
         let info = classify(&c);
         let country = country(&c);
+        let notable = notable(&c);
         let mut t = Track {
             c,
             info,
             country,
+            notable,
+            notable_alerted: false,
             hist: VecDeque::new(),
             first_seen: now,
             last_listed: now,
@@ -89,6 +99,7 @@ impl Track {
             c.pos_is_last_known = self.c.pos_is_last_known;
         }
         self.c = c;
+        self.notable = notable(&self.c);
         if reclassify {
             self.info = classify(&self.c);
         }

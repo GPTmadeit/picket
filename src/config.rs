@@ -69,6 +69,12 @@ pub struct Config {
     pub mask_position: bool,
     pub check_updates: bool,
     pub intro: bool,
+    /// Military traffic that comes this close to home goes in the sightings log. 0 turns it off.
+    pub log_radius_nm: f64,
+    /// Announce rare and strategic aircraft (E-4B, B-2, Air Force One…) when they come into view.
+    pub notable_alerts: bool,
+    /// `picket watch`: desktop notifications as well as printed lines.
+    pub notify: bool,
 }
 
 impl Default for Config {
@@ -94,6 +100,9 @@ impl Default for Config {
             mask_position: false,
             check_updates: true,
             intro: true,
+            log_radius_nm: 150.0,
+            notable_alerts: true,
+            notify: true,
         }
     }
 }
@@ -152,6 +161,7 @@ impl Config {
         self.sweep_seconds = fix(self.sweep_seconds, 1.0, 30.0, 4.0);
         self.poll_seconds = fix(self.poll_seconds, 2.0, 300.0, 5.0);
         self.alert_radius_nm = fix(self.alert_radius_nm, 0.0, 1000.0, 25.0);
+        self.log_radius_nm = fix(self.log_radius_nm, 0.0, 6000.0, 150.0);
         self.fps = self.fps.clamp(4, 60);
         if let Some(a) = self.cell_aspect
             && !(a.is_finite() && (0.2..=2.0).contains(&a))

@@ -323,6 +323,8 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
         };
         let fg = if emerg {
             pal.alert
+        } else if t.notable.is_some() && !selected {
+            pal.warn
         } else if selected {
             pal.text_hi
         } else if stale {
@@ -356,6 +358,24 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
                 let typ: String = t.type_column().chars().take(4).collect();
                 let line = format!(" {} {ident:<8} {typ:<4} {:03.0}° {:>6} NM", t.info.role.symbol(), v.bearing, scope::fmt_nm(v.range.round()));
                 text(buf, ix, y, max, &line, pal.text, false);
+                y += 1;
+            }
+        }
+        let best: Vec<_> = app.top.iter().filter(|tp| app.tracks.get(&tp.hex).is_some_and(|t| t.notable.is_some() || t.emergency().is_some())).take(3).collect();
+        if app.snapshots > 0 && !best.is_empty() && y + 2 < list_end {
+            y += 1;
+            text(buf, ix, y, max, "  most notable up now (e: all):", pal.text_dim, false);
+            y += 1;
+            for tp in best {
+                if y >= list_end {
+                    break;
+                }
+                let Some(t) = app.tracks.get(&tp.hex) else { continue };
+                let ident: String = t.c.short_ident().chars().take(8).collect();
+                let why = crate::rank::why(t.notable, t.emergency().as_deref(), t.info.role);
+                let line = format!(" {} {ident:<8} {:>6}NM ", t.info.role.symbol(), scope::fmt_nm(tp.range.round()));
+                let x = text(buf, ix, y, max, &line, pal.text, false);
+                text(buf, x, y, max, &why, pal.warn, false);
                 y += 1;
             }
         }
@@ -486,7 +506,13 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
             let gap = (iw as usize).saturating_sub(ident.chars().count() + role.chars().count() + 3);
             line(buf, &mut y, &[(&ident, pal.text_hi, true), (&" ".repeat(gap), pal.text, false), (&role, pal.accent, false)]);
             let name: String = t.type_name().to_uppercase().chars().take(iw as usize - 2).collect();
-            line(buf, &mut y, &[(&name, pal.text, false)]);
+            match t.notable {
+                Some(n) if !name.contains(n) => {
+                    let name: String = name.chars().take((iw as usize).saturating_sub(n.chars().count() + 5)).collect();
+                    line(buf, &mut y, &[(&name, pal.text, false), ("  ", pal.text, false), (&format!("◎ {n}"), pal.warn, true)])
+                }
+                _ => line(buf, &mut y, &[(&name, pal.text, false)]),
+            }
             let mut ids = format!("HEX {}", t.c.hex.to_uppercase());
             if let Some(reg) = &t.c.reg {
                 ids.push_str(&format!("  REG {reg}"));
@@ -582,6 +608,7 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
             EvKind::Emergency => pal.alert,
             EvKind::Close | EvKind::Warn => pal.warn,
             EvKind::New => pal.accent,
+            EvKind::Notable => pal.warn,
             EvKind::Lost => pal.text_dim,
             EvKind::Info => pal.info,
         };
@@ -605,11 +632,12 @@ fn overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         Overlay::Layers => layers(buf, area, app, pal),
         Overlay::Input { kind, text: t, error } => input(buf, area, app, pal, kind, t, error.as_deref()),
         Overlay::Intro { start } => intro(buf, area, app, pal, app.now - start),
+        Overlay::Notable { since } => notable(buf, area, app, pal, *since),
     }
 }
 
 fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 78, 36);
+    let r = center_box(area, 78, 37);
     frame_box(buf, r, pal, "PICKET · KEYS", true);
     let keys: &[(&str, &str)] = &[
         ("+ - [ ] wheel", "zoom the range in and out"),
@@ -626,6 +654,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("s  < >", "sweep on/off, slower / faster"),
         ("o", "open scope: draw past the circle to the edges"),
         ("t", "next colour theme (omarchy follows your desktop)"),
+        ("e", "most notable: top contacts now, top sightings today"),
         ("b  p  P", "alert bell, side panel, mask your position"),
         ("q", "quit (settings are saved)"),
     ];
@@ -724,6 +753,86 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         text(buf, r.x + 3, y, max, "simulator: invented traffic, not real aircraft", pal.warn, false);
     }
     text(buf, r.x + 3, r.bottom() - 2, max, "any key closes", pal.text_dim, false);
+}
+
+fn hhmm(t: f64) -> String {
+    chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+}
+
+fn notable(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, since: f64) {
+    let r = center_box(area, 92, 34);
+    frame_box(buf, r, pal, "MOST NOTABLE", true);
+    let max = r.right() - 2;
+    let last = r.bottom().saturating_sub(3);
+    let x0 = r.x + 3;
+    let mut y = r.y + 2;
+    let room = (last.saturating_sub(y) as usize).saturating_sub(6);
+    let (now_rows, day_rows) = (room / 2, room - room / 2);
+
+    text(buf, x0, y, max, "UP NOW, WORLDWIDE", pal.text_hi, true);
+    text(buf, x0 + 19, y, max, "ranked: emergencies, rare and strategic types, role, how close", pal.text_dim, false);
+    y += 1;
+    text(buf, x0, y, max, &format!("      {:<10} {:<4} {:>3}  {:<5} {:>10} {:>4}  {:<14} WHY", "CALLSIGN", "TYPE", "SCR", "ALT", "RANGE", "BRG", "WHERE"), pal.text_dim, false);
+    y += 1;
+    let mut shown = 0;
+    for tp in &app.top {
+        if shown >= now_rows || y > last {
+            break;
+        }
+        let Some(t) = app.tracks.get(&tp.hex) else { continue };
+        shown += 1;
+        let ident: String = t.c.ident().chars().take(10).collect();
+        let typ: String = t.type_column().chars().take(4).collect();
+        let why = crate::rank::why(t.notable, t.emergency().as_deref(), t.info.role);
+        let hot = t.notable.is_some() || t.emergency().is_some();
+        let c = if t.emergency().is_some() { pal.alert } else if hot { pal.warn } else { pal.text };
+        let place = REGIONS[crate::app::region_of(t.c.pos.unwrap_or(app.home))];
+        let row = format!("{:>2}. {} {ident:<10} {typ:<4} {:>3}  {:<5} {:>7} NM {:03.0}°  {place:<14} ", shown, t.info.role.symbol(), tp.score, t.alt_column(), scope::fmt_nm(tp.range.round()), tp.bearing);
+        let x = text(buf, x0, y, max, &row, pal.text, false);
+        text(buf, x, y, max, &why, c, hot);
+        y += 1;
+    }
+    if shown == 0 {
+        text(buf, x0, y, max, if app.snapshots == 0 { "waiting for the first feed update" } else { "nothing up" }, pal.text_dim, false);
+        y += 1;
+    }
+
+    y += 1;
+    let radius = app.cfg.log_radius_nm;
+    let hist = app.recorder.history(since);
+    let title = format!("SEEN WITHIN {} NM, LAST 24 H", scope::fmt_nm(radius));
+    text(buf, x0, y, max, &title, pal.text_hi, true);
+    let note = format!("{} sightings", hist.len());
+    right(buf, max, y, &note, pal.text_dim, false);
+    y += 1;
+    text(buf, x0, y, max, &format!("    {:<10} {:<4} {:>3}  {:<5} {:>8} {:>4}  {:<12} WHY", "CALLSIGN", "TYPE", "SCR", "ALT", "CLOSEST", "BRG", "WHEN"), pal.text_dim, false);
+    y += 1;
+    let mut ranked: Vec<_> = hist.iter().map(|s| (crate::rank::sighting_score(s, radius), s)).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.last.total_cmp(&a.1.last)));
+    if ranked.is_empty() {
+        let why = if radius <= 0.0 { "the sightings log is off (log_radius_nm = 0)" } else if !app.home_set { "set your AO (g) to start the log" } else { "nothing yet: keep picket open, or run `picket watch` in the background" };
+        text(buf, x0, y, max, why, pal.text_dim, false);
+    }
+    for (i, (score, s)) in ranked.iter().take(day_rows).enumerate() {
+        if y > last {
+            break;
+        }
+        let ident: String = s.ident.chars().take(10).collect();
+        let typ: String = s.typ.clone().unwrap_or_else(|| if s.is_sea() { "SHIP".into() } else { s.role.clone() }).chars().take(4).collect();
+        let alt = match s.min_alt {
+            Some(a) if !s.is_sea() => format!("{:03}", (a.max(0) + 50) / 100),
+            _ => "   ".into(),
+        };
+        let open = app.recorder.open.contains_key(&s.id) || app.recorder.open.values().any(|o| o.id == s.id);
+        let when = if open { format!("{}-now ", hhmm(s.first)) } else { format!("{}-{}", hhmm(s.first), hhmm(s.last)) };
+        let row = format!("{:>2}. {ident:<10} {typ:<4} {:>3}  {alt:<5} {:>5} NM {:03.0}°  {when:<12} ", i + 1, score, scope::fmt_nm((s.min_nm * 10.0).round() / 10.0), s.min_brg);
+        let hot = s.notable.is_some() || s.emergency.is_some();
+        let c = if s.emergency.is_some() { pal.alert } else if hot { pal.warn } else { pal.text_dim };
+        let x = text(buf, x0, y, max, &row, pal.text, false);
+        text(buf, x, y, max, &crate::rank::why_sighting(s), c, hot);
+        y += 1;
+    }
+    text(buf, x0, r.bottom() - 2, max, "closest approach shown · picket log for the full list · any key closes", pal.text_dim, false);
 }
 
 fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {

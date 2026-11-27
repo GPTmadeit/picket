@@ -397,6 +397,52 @@ pub fn is_us_military_block(hex: &str) -> bool {
     parse_hex(hex).is_some_and(|a| (0xADF7C8..=0xAFFFFF).contains(&a))
 }
 
+/// Aircraft worth calling out wherever they are: rare, strategic or VIP. Returns a short name.
+/// Looked up by type designator first, then by the callsigns some of them always use.
+pub fn notable(icao_type: Option<&str>, callsign: Option<&str>, hex: &str) -> Option<&'static str> {
+    let t = icao_type.map(|t| t.trim().to_ascii_uppercase()).unwrap_or_default();
+    let by_type = match t.as_str() {
+        "E4" => Some("E-4B NIGHTWATCH"),
+        // A US military 747-200 is an E-4B or one of the two VC-25As.
+        "B742" if is_us_military_block(hex) => Some("E-4B / VC-25A"),
+        "VC25" => Some("VC-25 PRESIDENTIAL"),
+        "E6" => Some("E-6B TACAMO"),
+        "B2" => Some("B-2 SPIRIT"),
+        "B52" => Some("B-52 BOMBER"),
+        "B1" => Some("B-1B BOMBER"),
+        "TU95" => Some("TU-95 BEAR"),
+        "T160" => Some("TU-160 BLACKJACK"),
+        "TU22" => Some("TU-22M BACKFIRE"),
+        "U2" => Some("U-2 DRAGON LADY"),
+        "R135" => Some("RC-135 RECON"),
+        "E3TF" | "E3CF" => Some("E-3 AWACS"),
+        "E737" => Some("E-7 WEDGETAIL"),
+        "E8" => Some("E-8 JSTARS"),
+        "A50" => Some("A-50 MAINSTAY"),
+        "Q4" => Some("RQ-4 GLOBAL HAWK"),
+        "F22" => Some("F-22 RAPTOR"),
+        _ => None,
+    };
+    if by_type.is_some() {
+        return by_type;
+    }
+    let cs = callsign.map(|c| c.trim().to_ascii_uppercase()).unwrap_or_default();
+    let digits_after = |p: &str| cs.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.len() <= 5 && r.chars().all(|c| c.is_ascii_digit()));
+    if cs == "AF1" || cs == "AIRFORCE1" {
+        Some("AIR FORCE ONE")
+    } else if cs == "AF2" {
+        Some("AIR FORCE TWO")
+    } else if digits_after("SAM") {
+        Some("SPECIAL AIR MISSION")
+    } else if digits_after("FORTE") {
+        Some("RQ-4 GLOBAL HAWK")
+    } else if digits_after("GORDO") {
+        Some("E-4B NIGHTWATCH")
+    } else {
+        None
+    }
+}
+
 pub fn emergency_squawk(sq: &str) -> Option<&'static str> {
     match sq {
         "7500" => Some("HIJACK"),
@@ -459,6 +505,19 @@ mod tests {
         assert_eq!(country_of("zzzzzz"), None);
         assert!(is_us_military_block("ae1460"));
         assert!(!is_us_military_block("a1b2c3"));
+    }
+
+    #[test]
+    fn notable_aircraft() {
+        assert_eq!(notable(Some("E4"), None, "adfeb7"), Some("E-4B NIGHTWATCH"));
+        assert_eq!(notable(Some("b2"), Some("SPIRT21"), "ae0000"), Some("B-2 SPIRIT"));
+        assert_eq!(notable(Some("B742"), None, "adfeb7"), Some("E-4B / VC-25A"));
+        assert_eq!(notable(Some("B742"), None, "730000"), None, "not a US military 747");
+        assert_eq!(notable(Some("C32"), Some("SAM44"), "ae0000"), Some("SPECIAL AIR MISSION"));
+        assert_eq!(notable(None, Some("SAMSON1"), "ae0000"), None);
+        assert_eq!(notable(Some("GLF5"), Some("FORTE11"), "ae0000"), Some("RQ-4 GLOBAL HAWK"));
+        assert_eq!(notable(Some("K35R"), Some("RCH871"), "ae0000"), None);
+        assert_eq!(notable(None, None, "ae0000"), None);
     }
 
     #[test]

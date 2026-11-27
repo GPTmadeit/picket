@@ -276,7 +276,8 @@ fn i(v: &Value, k: &str) -> Option<i32> {
 fn parse_one(v: &Value, now: f64, feed: u8) -> Option<Contact> {
     let hex = s(v, "hex")?.to_ascii_lowercase();
     let mut c = Contact::blank(&hex);
-    c.callsign = s(v, "flight").map(|x| x.to_ascii_uppercase());
+    // Some transponders send '@' (blank in the six-bit charset) instead of a callsign.
+    c.callsign = s(v, "flight").map(|x| x.trim_matches(|ch: char| ch == '@' || ch.is_whitespace()).to_ascii_uppercase()).filter(|x| !x.is_empty());
     c.reg = s(v, "r");
     c.icao_type = s(v, "t").map(|x| x.to_ascii_uppercase());
     c.desc = s(v, "desc");
