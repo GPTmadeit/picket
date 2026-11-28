@@ -212,13 +212,15 @@ pub struct Recorder {
     pub radius_nm: f64,
     /// Off in the demo and in tests.
     pub write: bool,
+    /// Whether the history view reads the file (on whenever writing is).
+    pub read: bool,
     /// Finished this run, newest last (also in the file).
     pub closed: Vec<Sighting>,
 }
 
 impl Recorder {
     pub fn new(radius_nm: f64, write: bool) -> Recorder {
-        Recorder { open: HashMap::new(), radius_nm, write, closed: vec![] }
+        Recorder { open: HashMap::new(), radius_nm, write, read: write, closed: vec![] }
     }
 
     /// Notes where `t` is now. Returns true if this starts a new sighting.
@@ -269,7 +271,7 @@ impl Recorder {
 
     /// What the history view shows: the file since `since` plus what's open now, newest first.
     pub fn history(&self, since: f64) -> Vec<Sighting> {
-        let mut v: Vec<Sighting> = if self.write { read_all() } else { self.closed.clone() };
+        let mut v: Vec<Sighting> = if self.read { read_all() } else { self.closed.clone() };
         v.retain(|s| s.last >= since);
         v.extend(self.open.values().cloned());
         merge(v)

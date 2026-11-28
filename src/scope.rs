@@ -648,7 +648,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
                     _ => t.alt_column(),
                 },
             ),
-            LabelMode::Full => (format!("{ident} {}", t.type_label()), format!("{}{}{:>4}", alt_short(t.alt_ft(), t.on_ground()), trend(t.c.vrate), t.c.gs.map(|s| format!("{s:.0}")).unwrap_or_default())),
+            LabelMode::Full => {
+                let doing = app.doing.get(&v.hex).and_then(|d| d.tag()).map(|d| format!(" {d}")).unwrap_or_default();
+                (format!("{ident} {}", t.type_label()), format!("{}{}{:>4}{doing}", alt_short(t.alt_ft(), t.on_ground()), trend(t.c.vrate), t.c.gs.map(|s| format!("{s:.0}")).unwrap_or_default()))
+            }
             LabelMode::Brief => (ident, String::new()),
             LabelMode::Off => (String::new(), String::new()),
         };
@@ -668,6 +671,21 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             line1,
             line2,
         });
+    }
+
+    // Refuelling and formation partners, joined by a line.
+    if fx {
+        let at: std::collections::HashMap<&str, (f64, f64)> = blips.iter().map(|b| (b.hex.as_str(), (b.x, b.y))).collect();
+        for (hex, d) in &app.doing {
+            let Some(&a) = at.get(hex.as_str()) else { continue };
+            for other in d.aar.iter().chain(d.flight.iter()) {
+                if other.as_str() > hex.as_str()
+                    && let Some(&b) = at.get(other.as_str())
+                {
+                    line(&mut cache.lead, &g, a, b, SOLID, &mut 0, true);
+                }
+            }
+        }
     }
 
     // The beam.

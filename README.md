@@ -15,6 +15,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 - **A sightings log.** Everything that comes within 150 NM of you is logged on your PC, with when, how close and how high. `picket log` shows what passed by while you weren't looking.
 - **`picket watch`** keeps watch without the screen. It logs sightings and sends a desktop notification for traffic near you, emergency squawks and rare aircraft. On Linux, `picket watch --install` runs it in the background whenever you're logged in.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
+- **Reads what they're doing.** picket spots aircraft **orbiting** on station (tankers and ISR), flying in **formation**, and **refuelling** from a tanker. It tags them on the scope (`ORB`, `FLT2`, `AAR`), draws a line between refuelling and formation partners, notes it on the track card, logs it (`ACT`), and ranks them higher under "most notable".
+- **Intel.** Press `i` (or run `picket stats`) for 30 days of your sightings log: a bar chart of the busiest hours of the day, a breakdown by weekday, the top types, flags and callsigns that come by, the closest pass ever, and the rare ones. Handy when the sky is often empty and you want to know when to look.
 - **Effects:** a ripple spreads from a contact as the beam paints it: new contacts, rare aircraft, and emergencies (in red). Selecting a track locks corner brackets onto it and draws a dotted bearing line from your home. A contact that drops off the feeds leaves a fading `× LOST` mark where it was last seen.
 - **Day and night:** zoomed out past about 400 NM, the scope draws the day/night line and dims the map on the night side. A corner readout gives the sun's elevation at your AO.
 - **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
@@ -27,6 +29,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | | |
 |---|---|
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
+
+![refuelling, a formation and orbits, read from the tracks (demo traffic)](docs/activity.png)
 
 ![the most notable view (demo traffic)](docs/notable.png)
 
@@ -66,6 +70,7 @@ picket --at "38.80, -104.70" --range 150
 picket --theme amber
 picket demo                 # invented traffic, for when the sky is quiet
 picket list                 # print what's in range and exit (add --json for scripts)
+picket stats                # busiest hours and days, top types, flags and callsigns (--days 90)
 picket log                  # what came within range in the last 24 h (--top: most notable first, --hours 168: a week)
 picket watch                # no screen: log sightings and pop up alerts (--all: every new contact)
 picket watch --install      # Linux: run that in the background whenever you're logged in (--uninstall removes it)
@@ -102,6 +107,7 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 | `s`, `<` `>` | sweep on or off; slower or faster |
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
+| `i` | intel: 30 days of sightings, busiest hours, top types, flags and callsigns |
 | `e` | most notable: the top contacts up now worldwide, and today's top sightings near you |
 | `b` / `p` / `P` | alert bell / side panel / mask your position (for screenshots) |
 | `?` | help, symbol legend and feed health |

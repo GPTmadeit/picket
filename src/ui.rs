@@ -520,6 +520,11 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
                 }
                 _ => line(buf, &mut y, &[(&name, pal.text, false)]),
             }
+            if let Some(d) = app.doing.get(&t.c.hex) {
+                let ident = |h: &str| app.tracks.get(h).map(|x| x.c.short_ident()).unwrap_or_else(|| h.to_uppercase());
+                let w: String = d.words(ident).chars().take(iw as usize - 2).collect();
+                line(buf, &mut y, &[(&w, pal.accent, true)]);
+            }
             let mut ids = format!("HEX {}", t.c.hex.to_uppercase());
             if let Some(reg) = &t.c.reg {
                 ids.push_str(&format!("  REG {reg}"));
@@ -616,6 +621,7 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
             EvKind::Close | EvKind::Warn => pal.warn,
             EvKind::New => pal.accent,
             EvKind::Notable => pal.warn,
+            EvKind::Activity => pal.accent,
             EvKind::Lost => pal.text_dim,
             EvKind::Info => pal.info,
         };
@@ -640,11 +646,12 @@ fn overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         Overlay::Input { kind, text: t, error } => input(buf, area, app, pal, kind, t, error.as_deref()),
         Overlay::Intro { start } => intro(buf, area, app, pal, app.now - start),
         Overlay::Notable { since } => notable(buf, area, app, pal, *since),
+        Overlay::Stats => stats(buf, area, app, pal),
     }
 }
 
 fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 78, 37);
+    let r = center_box(area, 78, 38);
     frame_box(buf, r, pal, "PICKET · KEYS", true);
     let keys: &[(&str, &str)] = &[
         ("+ - [ ] wheel", "zoom the range in and out"),
@@ -662,6 +669,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("o", "open scope: draw past the circle to the edges"),
         ("t", "next colour theme (omarchy follows your desktop)"),
         ("e", "most notable: top contacts now, top sightings today"),
+        ("i", "intel: 30 days of sightings, busiest hours, top types"),
         ("b  p  P", "alert bell, side panel, mask your position"),
         ("q", "quit (settings are saved)"),
     ];
@@ -793,7 +801,11 @@ fn notable(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, since: f64) {
         shown += 1;
         let ident: String = t.c.ident().chars().take(10).collect();
         let typ: String = t.type_column().chars().take(4).collect();
-        let why = crate::rank::why(t.notable, t.emergency().as_deref(), t.info.role);
+        let doing = app.doing.get(&tp.hex).and_then(|d| d.tag());
+        let why = match (&doing, t.notable, t.emergency()) {
+            (Some(d), None, None) => format!("{} · {}", t.info.role.name(), match d.as_str() { "AAR" => "REFUELLING", "ORB" => "ORBITING", _ => "FORMATION" }),
+            _ => crate::rank::why(t.notable, t.emergency().as_deref(), t.info.role),
+        };
         let hot = t.notable.is_some() || t.emergency().is_some();
         let c = if t.emergency().is_some() { pal.alert } else if hot { pal.warn } else { pal.text };
         let place = REGIONS[crate::app::region_of(t.c.pos.unwrap_or(app.home))];
@@ -809,7 +821,7 @@ fn notable(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, since: f64) {
 
     y += 1;
     let radius = app.cfg.log_radius_nm;
-    let hist = app.recorder.history(since);
+    let hist: Vec<_> = app.history.iter().filter(|s| s.last >= since).cloned().collect();
     let title = format!("SEEN WITHIN {} NM, LAST 24 H", scope::fmt_nm(radius));
     text(buf, x0, y, max, &title, pal.text_hi, true);
     let note = format!("{} sightings", hist.len());
@@ -843,6 +855,93 @@ fn notable(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, since: f64) {
         y += 1;
     }
     text(buf, x0, r.bottom() - 2, max, "closest approach shown · picket log for the full list · any key closes", pal.text_dim, false);
+}
+
+fn stats(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
+    let r = center_box(area, 92, 34);
+    frame_box(buf, r, pal, "INTEL · LAST 30 DAYS", true);
+    let st = crate::stats::compute(&app.history, app.now);
+    let max = r.right() - 2;
+    let x0 = r.x + 3;
+    let mut y = r.y + 2;
+    let radius = scope::fmt_nm(app.cfg.log_radius_nm);
+    if st.total == 0 {
+        text(buf, x0, y, max, &format!("no sightings within {radius} NM yet."), pal.text, false);
+        text(buf, x0, y + 2, max, "the log fills while this scope is open, or around the clock with:", pal.text_dim, false);
+        text(buf, x0 + 2, y + 3, max, "picket watch --install", pal.accent, true);
+        text(buf, x0, r.bottom() - 2, max, "any key closes", pal.text_dim, false);
+        return;
+    }
+    let head = format!("{} SIGHTINGS WITHIN {radius} NM", st.total);
+    let x = text(buf, x0, y, max, &head, pal.text_hi, true);
+    text(buf, x + 2, y, max, &format!("{} air · {} sea · {} different · 24 h {} · 7 d {}", st.air, st.sea, st.unique, st.last_day, st.last_week), pal.text_dim, false);
+    y += 2;
+
+    // When: a bar per hour of the day, the current hour and the busiest picked out.
+    text(buf, x0, y, max, "BY HOUR OF DAY", pal.text_hi, true);
+    if let Some(b) = crate::stats::busiest_hour(&st) {
+        right(buf, max, y, &format!("busiest {b:02}:00-{:02}:00", (b + 1) % 24), pal.warn, false);
+    }
+    y += 1;
+    let now_h = chrono::Local::now().format("%H").to_string().parse::<usize>().unwrap_or(0);
+    let busiest = crate::stats::busiest_hour(&st);
+    let rows = crate::stats::bars(&st.by_hour, 6);
+    for row in &rows {
+        for (h, ch) in row.chars().enumerate() {
+            let c = if Some(h) == busiest { pal.warn } else if h == now_h { pal.text_hi } else { pal.accent };
+            let s: String = [ch, ch].iter().collect();
+            text(buf, x0 + 4 + h as u16 * 3, y, max, &s, c, false);
+        }
+        y += 1;
+    }
+    for h in (0..24).step_by(3) {
+        let c = if h == now_h / 3 * 3 { pal.text } else { pal.text_dim };
+        text(buf, x0 + 4 + h as u16 * 3, y, max, &format!("{h:02}"), c, false);
+    }
+    text(buf, x0 + 4 + now_h as u16 * 3, y + 1, max, "▲now", pal.text_hi, false);
+    y += 3;
+
+    // Left: weekdays. Right: types, flags, callsigns.
+    let top_y = y;
+    text(buf, x0, y, max, "BY WEEKDAY", pal.text_hi, true);
+    y += 1;
+    let wmax = st.by_weekday.iter().copied().max().unwrap_or(1).max(1);
+    for (i, d) in crate::stats::WEEKDAYS.iter().enumerate() {
+        let n = st.by_weekday[i];
+        let w = (n * 24).div_ceil(wmax);
+        let x = text(buf, x0, y, max, &format!("{d} "), pal.text_dim, false);
+        let x = text(buf, x, y, max, &"█".repeat(w), pal.accent, false);
+        text(buf, x + 1, y, max, &n.to_string(), pal.text, false);
+        y += 1;
+    }
+    let cx = x0 + 40;
+    let mut ry = top_y;
+    for (title, v) in [("TYPES", &st.types), ("FLAGS", &st.countries), ("CALLSIGNS", &st.callsigns)] {
+        let x = text(buf, cx, ry, max, &format!("{title:<10}"), pal.text_hi, true);
+        let items: Vec<String> = v.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        let line: String = items.join("  ").chars().take((max - x) as usize).collect();
+        text(buf, x, ry, max, if line.is_empty() { "-" } else { &line }, pal.text, false);
+        ry += 2;
+    }
+    y = y.max(ry) + 1;
+    let fmt_t = |t: f64| chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string()).unwrap_or_default();
+    if let Some(c) = &st.closest
+        && y < r.bottom() - 3
+    {
+        let x = text(buf, x0, y, max, "CLOSEST   ", pal.text_hi, true);
+        let alt = c.min_alt.filter(|_| !c.is_sea()).map(|a| format!(" at {}", alt_text(Some(a), a == 0))).unwrap_or_default();
+        text(buf, x, y, max, &format!("{} {} {:.1} NM {:03.0}°{alt} · {}", c.ident, c.typ.clone().unwrap_or_else(|| c.role.clone()), c.min_nm, c.min_brg, fmt_t(c.first)), pal.text, false);
+        y += 1;
+    }
+    for s in &st.notable {
+        if y >= r.bottom() - 2 {
+            break;
+        }
+        let x = text(buf, x0, y, max, "RARE      ", pal.warn, true);
+        text(buf, x, y, max, &format!("{} {} {:.0} NM · {}", s.ident, crate::rank::why_sighting(s), s.min_nm, fmt_t(s.first)), pal.text, false);
+        y += 1;
+    }
+    text(buf, x0, r.bottom() - 2, max, "picket stats prints this · any key closes", pal.text_dim, false);
 }
 
 fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {

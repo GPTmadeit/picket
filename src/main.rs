@@ -2,6 +2,7 @@
 //! around you.
 
 mod app;
+mod behavior;
 mod config;
 mod demo;
 mod feed;
@@ -15,6 +16,7 @@ mod rank;
 mod scope;
 mod ships;
 mod sightings;
+mod stats;
 mod theme;
 mod tracks;
 mod ui;
@@ -96,6 +98,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What the sightings log says: busiest hours and days, top types, flags and callsigns
+    Stats {
+        /// How many days back
+        #[arg(long, default_value_t = 30.0, value_name = "D")]
+        days: f64,
+    },
     /// Save your free aisstream.io key, which turns on ships worldwide (no key: show how to get one)
     AisKey {
         /// The key; "none" removes the saved one
@@ -121,7 +129,7 @@ enum Cmd {
         /// Select the nth track in range
         #[arg(long)]
         select: Option<usize>,
-        /// Show an overlay: help, layers, goto, intro, notable
+        /// Show an overlay: help, layers, goto, intro, notable, stats
         #[arg(long)]
         overlay: Option<String>,
         /// Physical width/height of one dot
@@ -197,6 +205,10 @@ fn main() -> Result<()> {
             }
         }
         Some(Cmd::Log { hours, top, json }) => watch::log(&cfg, hours.max(0.1), top, json),
+        Some(Cmd::Stats { days }) => {
+            stats::print(&cfg, days.clamp(1.0, 365.0));
+            Ok(())
+        }
         Some(Cmd::Update { check }) => cmd_update(check),
         Some(Cmd::Render { size, seconds, live, select, overlay, aspect, open, bench, out }) => {
             cfg.open_scope = open;
@@ -706,6 +718,7 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
     let start = if live { now() } else { 1_800_000_000.0 };
     let mut app = App::new(cfg.clone(), map, !live, start, None);
     app.recorder.write = false;
+    app.recorder.read = live;
     app.dot_aspect = aspect;
     let fps = 20.0;
     let mut t = start;
@@ -764,8 +777,10 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
         Some("goto") => app::Overlay::Input { kind: app::InputKind::Goto, text: "Colorado Springs".into(), error: None },
         Some("intro") => app::Overlay::Intro { start: t - 2.2 },
         Some("notable") => app::Overlay::Notable { since: t - 86400.0 },
+        Some("stats") => app::Overlay::Stats,
         _ => app::Overlay::None,
     };
+    app.refresh_history(t);
     buf.reset();
     ui::draw_buf(&mut buf, area, &mut app);
     std::fs::write(out, buffer_to_ansi(&buf))?;

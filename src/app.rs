@@ -62,6 +62,8 @@ pub enum EvKind {
     Close,
     Emergency,
     Notable,
+    /// Something a track is doing: refuelling, flying in formation, orbiting.
+    Activity,
     Info,
     Warn,
 }
@@ -74,6 +76,7 @@ impl EvKind {
             EvKind::Close => "NEAR",
             EvKind::Emergency => "EMRG",
             EvKind::Notable => "RARE",
+            EvKind::Activity => "ACT ",
             EvKind::Info => "INFO",
             EvKind::Warn => "WARN",
         }
@@ -139,6 +142,8 @@ pub enum Overlay {
     Intro { start: f64 },
     /// The most notable contacts up now, and the day's most notable sightings.
     Notable { since: f64 },
+    /// What the sightings log says about the last 30 days.
+    Stats,
 }
 
 /// Where a contact was when it dropped off the feeds; drawn as a fading mark for a while.
@@ -249,6 +254,13 @@ pub struct App {
     rank_check: f64,
     /// Contacts lost recently, for the scope's fading marks.
     pub ghosts: Vec<Ghost>,
+    /// What tracks are doing (orbiting, formation, refuelling), by hex.
+    pub doing: std::collections::HashMap<String, crate::behavior::Doing>,
+    /// The sightings log, read for the overlays at most every few seconds.
+    pub history: Vec<crate::sightings::Sighting>,
+    history_at: f64,
+    /// Activities already logged ("AAR:hex", "FLT:hex", "ORB:hex"), so each is said once.
+    activity_said: std::collections::HashSet<String>,
 }
 
 pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
@@ -321,6 +333,10 @@ impl App {
             headless: false,
             rank_check: 0.0,
             ghosts: vec![],
+            doing: Default::default(),
+            history: vec![],
+            history_at: f64::NEG_INFINITY,
+            activity_said: Default::default(),
             cfg,
         };
         let t = app.cfg.theme.clone();
@@ -630,6 +646,9 @@ impl App {
                 }
             }
         }
+        if matches!(self.overlay, Overlay::Notable { .. } | Overlay::Stats) {
+            self.refresh_history(now);
+        }
         if now - self.rank_check > 2.0 {
             self.rank_check = now;
             self.rank_and_record(now);
@@ -659,20 +678,75 @@ impl App {
 
     /// Ranks every track worldwide and notes the ones near home in the sightings log.
     fn rank_and_record(&mut self, now: f64) {
+        let positions: Vec<(String, LatLon)> = self.tracks.map.iter().filter_map(|(h, t)| Some((h.clone(), t.estimate(now)?))).collect();
+        let refs: Vec<(&str, LatLon)> = positions.iter().map(|(h, p)| (h.as_str(), *p)).collect();
+        self.doing = crate::behavior::assess(&self.tracks.map, &refs, now);
+        self.announce_activity();
         let mut top = Vec::with_capacity(self.tracks.map.len());
         let radius = self.cfg.log_radius_nm.max(self.cfg.alert_radius_nm);
-        for (hex, t) in &self.tracks.map {
-            let Some(p) = t.estimate(now) else { continue };
-            let (range, bearing) = geo::range_bearing(self.home, p);
+        for (hex, p) in &positions {
+            let Some(t) = self.tracks.map.get(hex) else { continue };
+            let (range, bearing) = geo::range_bearing(self.home, *p);
             if self.home_set && !t.is_stale(now) {
-                self.recorder.observe(t, self.home, p, now);
+                self.recorder.observe(t, self.home, *p, now);
             }
-            top.push(Top { hex: hex.clone(), score: crate::rank::track_score(t, range, radius), range, bearing });
+            let extra = self.doing.get(hex).map(|d| d.score()).unwrap_or(0);
+            top.push(Top { hex: hex.clone(), score: crate::rank::track_score(t, range, radius) + extra, range, bearing });
         }
         top.sort_by(|a, b| b.score.cmp(&a.score).then(a.range.total_cmp(&b.range)));
         top.truncate(30);
         self.top = top;
         self.recorder.tick(now);
+    }
+
+    /// Logs refuelling, formations and orbits once each, when they're in view.
+    fn announce_activity(&mut self) {
+        let in_view: std::collections::HashMap<&str, &Vis> = self.visible.iter().map(|v| (v.hex.as_str(), v)).collect();
+        let ident = |h: &str| self.tracks.get(h).map(|t| t.c.short_ident()).unwrap_or_else(|| h.to_uppercase());
+        let mut live = std::collections::HashSet::new();
+        let mut lines = vec![];
+        for (hex, d) in &self.doing {
+            let tanker = self.tracks.get(hex).is_some_and(|t| t.info.role == crate::milinfo::Role::Tanker);
+            let mut said = |key: String, text: String| {
+                if let Some(v) = in_view.get(hex.as_str())
+                    && !self.activity_said.contains(&key)
+                {
+                    lines.push((key.clone(), format!("{text} {:03.0}°/{:.0}NM", v.bearing, v.range)));
+                }
+                live.insert(key);
+            };
+            if !d.aar.is_empty() && tanker {
+                let who: Vec<String> = d.aar.iter().map(|h| ident(h)).collect();
+                said(format!("AAR:{hex}"), format!("{} REFUELLING {}", ident(hex), who.join(" ")));
+            }
+            // A formation is said once, by its first member in name order.
+            if !d.flight.is_empty() && d.flight.iter().all(|o| o.as_str() > hex.as_str()) {
+                let who: Vec<String> = d.flight.iter().map(|h| ident(h)).collect();
+                said(format!("FLT:{hex}"), format!("FLIGHT OF {} {} {}", d.flight.len() + 1, ident(hex), who.join(" ")));
+            }
+            if let Some(cw) = d.orbit {
+                said(format!("ORB:{hex}"), format!("{} ORBITING {}", ident(hex), if cw { "CW" } else { "CCW" }));
+            }
+        }
+        // Once an activity ends it can be news again later.
+        self.activity_said.retain(|k| live.contains(k));
+        lines.sort();
+        for (key, text) in lines {
+            self.activity_said.insert(key);
+            if self.headless {
+                self.outbox.push((EvKind::Activity, text.clone()));
+            }
+            self.push_log(self.now, EvKind::Activity, text);
+        }
+    }
+
+    /// Keeps `history` (the last 30 days of sightings) fresh while an overlay needs it.
+    pub fn refresh_history(&mut self, now: f64) {
+        if now - self.history_at < 5.0 {
+            return;
+        }
+        self.history_at = now;
+        self.history = self.recorder.history(now - 30.0 * 86400.0);
     }
 
     /// Writes out the sightings still in progress (on quit).
@@ -849,7 +923,7 @@ impl App {
             return;
         }
         match self.overlay.clone() {
-            Overlay::Intro { .. } | Overlay::Help | Overlay::Notable { .. } => {
+            Overlay::Intro { .. } | Overlay::Help | Overlay::Notable { .. } | Overlay::Stats => {
                 self.overlay = Overlay::None;
                 return;
             }
@@ -983,7 +1057,14 @@ impl App {
                 self.toast(if self.cfg.mask_position { "POSITION MASKED".into() } else { "POSITION SHOWN".into() });
             }
             KeyCode::Char('?') | KeyCode::F(1) => self.overlay = Overlay::Help,
-            KeyCode::Char('e') => self.overlay = Overlay::Notable { since: self.now - 86400.0 },
+            KeyCode::Char('e') => {
+                self.history_at = f64::NEG_INFINITY;
+                self.overlay = Overlay::Notable { since: self.now - 86400.0 };
+            }
+            KeyCode::Char('i') => {
+                self.history_at = f64::NEG_INFINITY;
+                self.overlay = Overlay::Stats;
+            }
             _ => {}
         }
     }
@@ -1128,6 +1209,7 @@ mod tests {
         let mut a = App::new(cfg, map, false, 1000.0, None);
         // Never touch the real sightings log from a test.
         a.recorder.write = false;
+        a.recorder.read = false;
         a
     }
 

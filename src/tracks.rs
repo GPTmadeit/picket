@@ -10,7 +10,8 @@ use std::collections::{HashMap, VecDeque};
 pub const COAST_LIMIT_S: f64 = 60.0;
 /// A track that stops appearing in the feed is dropped after this long.
 pub const DROP_AFTER_S: f64 = 150.0;
-const HISTORY_S: f64 = 600.0;
+/// Twenty minutes: long enough to see a tanker go once round its racetrack.
+const HISTORY_S: f64 = 1200.0;
 /// Ships are slower and AIS coverage is patchier: a moored ship reports every three minutes and
 /// a ship between receivers can go quiet for longer. So they go stale later, dead-reckon for up
 /// to ten minutes and keep an hour of history.

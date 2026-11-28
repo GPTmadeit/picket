@@ -28,8 +28,9 @@ struct Sim {
 
 const FLEET: &[Sim] = &[
     Sim { hex: "ae5a01", call: "SHELL71", typ: "K35R", desc: "Boeing KC-135R Stratotanker", cat: "A5", reg: "62-3500", gs: 420.0, alt: 26000, alt_wobble: 0, path: Path::Orbit { brg: 45.0, dist: 55.0, a: 22.0, b: 7.0, rot: 60.0, phase: 0.0, ccw: false } },
-    Sim { hex: "ae5a02", call: "VIPER11", typ: "F16", desc: "General Dynamics F-16 Fighting Falcon", cat: "A6", reg: "88-0412", gs: 470.0, alt: 19000, alt_wobble: 2500, path: Path::Orbit { brg: 300.0, dist: 42.0, a: 8.0, b: 8.0, rot: 0.0, phase: 0.0, ccw: true } },
-    Sim { hex: "ae5a03", call: "VIPER12", typ: "F16", desc: "General Dynamics F-16 Fighting Falcon", cat: "A6", reg: "88-0417", gs: 470.0, alt: 20000, alt_wobble: 2500, path: Path::Orbit { brg: 300.0, dist: 42.0, a: 8.0, b: 8.0, rot: 0.0, phase: 35.0, ccw: true } },
+    Sim { hex: "ae5a02", call: "VIPER11", typ: "F16", desc: "General Dynamics F-16 Fighting Falcon", cat: "A6", reg: "88-0412", gs: 470.0, alt: 19000, alt_wobble: 0, path: Path::Orbit { brg: 300.0, dist: 42.0, a: 8.0, b: 8.0, rot: 0.0, phase: 0.0, ccw: true } },
+    Sim { hex: "ae5a03", call: "VIPER12", typ: "F16", desc: "General Dynamics F-16 Fighting Falcon", cat: "A6", reg: "88-0417", gs: 470.0, alt: 19500, alt_wobble: 0, path: Path::Orbit { brg: 300.0, dist: 42.0, a: 8.0, b: 8.0, rot: 0.0, phase: 6.0, ccw: true } },
+    Sim { hex: "ae5a0c", call: "HAWG31", typ: "A10", desc: "Fairchild A-10C Thunderbolt II", cat: "A6", reg: "79-0098", gs: 420.0, alt: 25500, alt_wobble: 0, path: Path::Orbit { brg: 45.0, dist: 55.0, a: 22.0, b: 7.0, rot: 60.0, phase: -1.0, ccw: false } },
     Sim { hex: "ae5a04", call: "RCH452", typ: "C17", desc: "Boeing C-17A Globemaster III", cat: "A5", reg: "05-5140", gs: 445.0, alt: 33000, alt_wobble: 0, path: Path::Transit { brg: 225.0, dist: 140.0, heading: 40.0, len: 280.0, offset: 0.35 } },
     Sim { hex: "ae5a05", call: "DUSTOFF2", typ: "H60", desc: "Sikorsky UH-60M Black Hawk", cat: "A7", reg: "13-20612", gs: 115.0, alt: 1500, alt_wobble: 300, path: Path::Orbit { brg: 160.0, dist: 7.0, a: 4.0, b: 2.5, rot: 20.0, phase: 0.0, ccw: false } },
     Sim { hex: "ae5a06", call: "PELICAN5", typ: "P8", desc: "Boeing P-8A Poseidon", cat: "A5", reg: "169329", gs: 300.0, alt: 24000, alt_wobble: 0, path: Path::Orbit { brg: 135.0, dist: 88.0, a: 30.0, b: 12.0, rot: 100.0, phase: 120.0, ccw: false } },

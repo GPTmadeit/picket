@@ -25,6 +25,7 @@ fn notify(kind: EvKind, body: &str) {
         EvKind::Emergency => "picket: EMERGENCY",
         EvKind::Close => "picket: traffic near you",
         EvKind::Notable => "picket: notable aircraft",
+        EvKind::Activity => "picket: activity",
         _ => "picket: new contact",
     };
     #[cfg(target_os = "linux")]
@@ -106,12 +107,13 @@ pub fn run(cfg: Config, all: bool) -> Result<()> {
             println!("{} feeds up: {} in range, {} military aircraft worldwide", stamp(t), app.visible.len(), app.global_count);
         }
         for (kind, text) in std::mem::take(&mut app.outbox) {
-            let wanted = matches!(kind, EvKind::Close | EvKind::Emergency | EvKind::Notable) || (all && kind == EvKind::New);
+            let alert = matches!(kind, EvKind::Close | EvKind::Emergency | EvKind::Notable);
+            let wanted = alert || kind == EvKind::Activity || (all && kind == EvKind::New);
             if !wanted {
                 continue;
             }
             println!("{} {} {text}", stamp(t), kind.tag());
-            if notify_on {
+            if notify_on && (alert || all) {
                 notify(kind, &text);
             }
         }
