@@ -170,6 +170,10 @@ fn header(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
         right_x = right_x.saturating_sub(7);
         text_bg(buf, right_x, y, right_x + 6, " DEMO ", pal.bg, pal.warn, true);
     }
+    if app.replay.is_some() {
+        right_x = right_x.saturating_sub(9);
+        text_bg(buf, right_x, y, right_x + 8, " REPLAY ", pal.bg, pal.info, true);
+    }
     // Left side, shortened to whatever room the clock leaves.
     let lmax = right_x.saturating_sub(1);
     let ao = if app.cfg.mask_position { "MASKED".to_string() } else { app.home_label.to_uppercase() };
@@ -189,9 +193,48 @@ fn header(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
     }
 }
 
+/// The replay's footer: keys, a timeline with how busy each part of it was, and the clock.
+fn replay_bar(buf: &mut Buffer, r: Rect, pal: &Palette, rp: &crate::replay::Replay) {
+    let (y, max) = (r.y, r.right());
+    let keys: &[(&str, &str)] = &[("space", if rp.playing { "pause" } else { "play" }), ("←→", "±10m"), ("< >", "speed"), ("r", "live")];
+    let mut x = r.x + 1;
+    for (k, what) in keys {
+        x = text(buf, x, y, max, k, pal.accent, true);
+        x = text(buf, x, y, max, &format!(" {what}  "), pal.text_dim, false);
+    }
+    let when = |t: f64| chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %H:%M").to_string()).unwrap_or_default();
+    let clock = format!(" {} {} {:.0}× ", if rp.playing { "▶" } else { "■" }, when(rp.t), rp.speed);
+    let start_label = format!("{} ", when(rp.start));
+    let cw = clock.chars().count() as u16;
+    let bar_x = x + start_label.chars().count() as u16;
+    let bar_end = max.saturating_sub(cw + 6);
+    if bar_end <= bar_x + 10 {
+        text(buf, max.saturating_sub(cw), y, max, &clock, pal.text_hi, true);
+        return;
+    }
+    text(buf, x, y, max, &start_label, pal.text_dim, false);
+    let n = (bar_end - bar_x) as usize;
+    let dens = rp.density(n);
+    let peak = dens.iter().copied().max().unwrap_or(0).max(1);
+    let k = ((rp.t - rp.start) / (rp.end - rp.start).max(1.0)).clamp(0.0, 1.0);
+    let head = ((n - 1) as f64 * k).round() as usize;
+    const LEVELS: [char; 5] = ['─', '▁', '▂', '▄', '▆'];
+    for (i, d) in dens.iter().enumerate() {
+        let lvl = if *d == 0 { 0 } else { 1 + (d * 3).div_ceil(peak).min(3) };
+        let (ch, c) = if i == head { ('●', pal.text_hi) } else if i < head { (LEVELS[lvl], pal.accent) } else { (LEVELS[lvl], pal.text_dim) };
+        text(buf, bar_x + i as u16, y, max, &ch.to_string(), c, i == head);
+    }
+    text(buf, bar_end + 1, y, max, "now", pal.text_dim, false);
+    text(buf, max.saturating_sub(cw), y, max, &clock, pal.text_hi, true);
+}
+
 fn footer(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
     let y = r.y;
     let max = r.right();
+    if let Some(rp) = &app.replay {
+        replay_bar(buf, r, pal, rp);
+        return;
+    }
     let keys: &[(&str, &str)] = &[
         ("+/-", "zoom"),
         ("←↑↓→", "pan"),
@@ -651,7 +694,7 @@ fn overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
 }
 
 fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 78, 38);
+    let r = center_box(area, 78, 39);
     frame_box(buf, r, pal, "PICKET · KEYS", true);
     let keys: &[(&str, &str)] = &[
         ("+ - [ ] wheel", "zoom the range in and out"),
@@ -669,6 +712,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("o", "open scope: draw past the circle to the edges"),
         ("t", "next colour theme (omarchy follows your desktop)"),
         ("e", "most notable: top contacts now, top sightings today"),
+        ("r", "replay the last day near you, sped up (space, ←→, < >)"),
         ("i", "intel: 30 days of sightings, busiest hours, top types"),
         ("b  p  P", "alert bell, side panel, mask your position"),
         ("q", "quit (settings are saved)"),

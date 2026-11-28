@@ -261,6 +261,10 @@ pub struct App {
     history_at: f64,
     /// Activities already logged ("AAR:hex", "FLT:hex", "ORB:hex"), so each is said once.
     activity_said: std::collections::HashSet<String>,
+    /// The last day flown again, when it's running.
+    pub replay: Option<crate::replay::Replay>,
+    /// Military airfields, for reading approaches and departures.
+    fields: Vec<crate::behavior::Field>,
 }
 
 pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
@@ -337,8 +341,17 @@ impl App {
             history: vec![],
             history_at: f64::NEG_INFINITY,
             activity_said: Default::default(),
+            replay: None,
+            fields: vec![],
             cfg,
         };
+        app.fields = app
+            .map
+            .places
+            .iter()
+            .filter(|p| p.kind == crate::mapdata::PlaceKind::Airbase)
+            .map(|p| crate::behavior::Field { pos: LatLon::new(p.lat, p.lon), name: p.name.clone() })
+            .collect();
         let t = app.cfg.theme.clone();
         app.apply_theme(&t);
         if !set {
@@ -422,7 +435,10 @@ impl App {
 
     pub fn on_msg(&mut self, m: Msg) {
         match m {
-            Msg::Snapshot(s) => self.on_snapshot(s),
+            Msg::Snapshot(s) => match &mut self.replay {
+                Some(r) => r.hold(s),
+                None => self.on_snapshot(s),
+            },
             Msg::Geocoded(r) => {
                 self.geocoding = false;
                 match r {
@@ -604,6 +620,7 @@ impl App {
     // ---- per-frame update ---------------------------------------------------------------------
 
     pub fn update(&mut self, dt: f64, now: f64) {
+        let now = self.replay_step(dt).unwrap_or(now);
         self.now = now;
         self.frame = self.frame.wrapping_add(1);
         // Zoom eases in log space so every step feels the same.
@@ -666,7 +683,9 @@ impl App {
 
         self.refresh_visible(now);
         self.sweep(dt, now);
-        self.check_alerts();
+        if self.replay.is_none() {
+            self.check_alerts();
+        }
         if self.ships.is_some() {
             let (c, r) = (self.center, self.reach);
             let moved = self.pushed_view.is_none_or(|(pc, pr)| geo::range_bearing(pc, c).0 > pr * 0.05 || (pr - r).abs() > pr * 0.05);
@@ -680,14 +699,14 @@ impl App {
     fn rank_and_record(&mut self, now: f64) {
         let positions: Vec<(String, LatLon)> = self.tracks.map.iter().filter_map(|(h, t)| Some((h.clone(), t.estimate(now)?))).collect();
         let refs: Vec<(&str, LatLon)> = positions.iter().map(|(h, p)| (h.as_str(), *p)).collect();
-        self.doing = crate::behavior::assess(&self.tracks.map, &refs, now);
+        self.doing = crate::behavior::assess(&self.tracks.map, &refs, &self.fields, now);
         self.announce_activity();
         let mut top = Vec::with_capacity(self.tracks.map.len());
         let radius = self.cfg.log_radius_nm.max(self.cfg.alert_radius_nm);
         for (hex, p) in &positions {
             let Some(t) = self.tracks.map.get(hex) else { continue };
             let (range, bearing) = geo::range_bearing(self.home, *p);
-            if self.home_set && !t.is_stale(now) {
+            if self.home_set && !t.is_stale(now) && self.replay.is_none() {
                 self.recorder.observe(t, self.home, *p, now);
             }
             let extra = self.doing.get(hex).map(|d| d.score()).unwrap_or(0);
@@ -696,7 +715,90 @@ impl App {
         top.sort_by(|a, b| b.score.cmp(&a.score).then(a.range.total_cmp(&b.range)));
         top.truncate(30);
         self.top = top;
-        self.recorder.tick(now);
+        if self.replay.is_none() {
+            self.recorder.tick(now);
+        }
+    }
+
+    /// Starts the replay of the last day, if anything was recorded.
+    pub fn start_replay(&mut self) {
+        let now = self.now;
+        let since = now - crate::replay::WINDOW_S;
+        let trails = self.recorder.trails_since(since);
+        let Some(first) = trails.iter().map(|t| t.start()).min_by(f64::total_cmp) else {
+            self.toast("NOTHING RECORDED YET: THE REPLAY FILLS AS TRAFFIC PASSES".into());
+            return;
+        };
+        let start = first.max(since);
+        let spans = self.recorder.history(since).iter().map(|s| (s.first, s.last)).collect();
+        let r = crate::replay::Replay {
+            trails,
+            start,
+            end: now,
+            t: start,
+            speed: 600.0,
+            playing: true,
+            reset: false,
+            live: std::mem::take(&mut self.tracks),
+            live_log: std::mem::take(&mut self.log),
+            live_ghosts: std::mem::take(&mut self.ghosts),
+            pending: vec![],
+            spans,
+        };
+        self.replay = Some(r);
+        self.banner = None;
+        self.follow = false;
+        self.selected = None;
+        self.reset_clocks();
+        self.push_log(start, EvKind::Info, "REPLAY: THE LAST DAY NEAR YOU".into());
+    }
+
+    /// Back to the live picture, caught up with what the feeds said meanwhile.
+    pub fn stop_replay(&mut self) {
+        let Some(r) = self.replay.take() else { return };
+        self.tracks = r.live;
+        self.log = r.live_log;
+        self.ghosts = r.live_ghosts;
+        self.selected = None;
+        self.follow = false;
+        self.banner = None;
+        self.now = crate::now();
+        self.reset_clocks();
+        for s in r.pending {
+            self.on_snapshot(s);
+        }
+        self.toast("LIVE".into());
+    }
+
+    fn reset_clocks(&mut self) {
+        self.rank_check = f64::NEG_INFINITY;
+        self.expire_check = f64::NEG_INFINITY;
+        self.theme_check = f64::NEG_INFINITY;
+        self.activity_said.clear();
+        self.doing.clear();
+    }
+
+    /// Moves the replay clock on and puts the recorded traffic where it was. Returns the replay
+    /// time, or None when not replaying.
+    fn replay_step(&mut self, dt: f64) -> Option<f64> {
+        let r = self.replay.as_mut()?;
+        if r.playing {
+            r.t += dt * r.speed;
+            if r.t >= r.end {
+                r.t = r.end;
+                r.playing = false;
+            }
+        }
+        let t = r.t;
+        let reset = std::mem::take(&mut r.reset);
+        let snap = crate::replay::snapshot_at(&r.trails, t);
+        if reset {
+            self.tracks = Tracks::default();
+            self.ghosts.clear();
+            self.reset_clocks();
+        }
+        self.tracks.apply(snap, t);
+        Some(t)
     }
 
     /// Logs refuelling, formations and orbits once each, when they're in view.
@@ -726,6 +828,10 @@ impl App {
             }
             if let Some(cw) = d.orbit {
                 said(format!("ORB:{hex}"), format!("{} ORBITING {}", ident(hex), if cw { "CW" } else { "CCW" }));
+            }
+            if let Some((inbound, name)) = &d.field {
+                let what = if *inbound { "APPROACH" } else { "DEPARTED" };
+                said(format!("{what}:{hex}"), format!("{} {what} {}", ident(hex), name.to_uppercase()));
             }
         }
         // Once an activity ends it can be news again later.
@@ -978,8 +1084,38 @@ impl App {
             Overlay::None => {}
         }
         let fast = k.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some(r) = &mut self.replay {
+            match k.code {
+                KeyCode::Char(' ') => {
+                    if !r.playing && r.t >= r.end {
+                        r.seek(r.start - r.end);
+                    }
+                    r.playing = !r.playing;
+                    return;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    let mins = if fast { 60.0 } else { 10.0 };
+                    r.seek(if k.code == KeyCode::Left { -mins * 60.0 } else { mins * 60.0 });
+                    return;
+                }
+                KeyCode::Char('<') | KeyCode::Char(',') => {
+                    r.faster(false);
+                    return;
+                }
+                KeyCode::Char('>') | KeyCode::Char('.') => {
+                    r.faster(true);
+                    return;
+                }
+                KeyCode::Char('r') | KeyCode::Esc => {
+                    self.stop_replay();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let step = if fast { 0.4 } else { 0.15 };
         match k.code {
+            KeyCode::Char('r') => self.start_replay(),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => {
                 if self.filter.is_some() {

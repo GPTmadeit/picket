@@ -15,7 +15,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 - **A sightings log.** Everything that comes within 150 NM of you is logged on your PC, with when, how close and how high. `picket log` shows what passed by while you weren't looking.
 - **`picket watch`** keeps watch without the screen. It logs sightings and sends a desktop notification for traffic near you, emergency squawks and rare aircraft. On Linux, `picket watch --install` runs it in the background whenever you're logged in.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
-- **Reads what they're doing.** picket spots aircraft **orbiting** on station (tankers and ISR), flying in **formation**, and **refuelling** from a tanker. It tags them on the scope (`ORB`, `FLT2`, `AAR`), draws a line between refuelling and formation partners, notes it on the track card, logs it (`ACT`), and ranks them higher under "most notable".
+- **Reads what they're doing.** picket spots aircraft **orbiting** on station (tankers and ISR), flying in **formation**, **refuelling** from a tanker, and on **approach** to or just **departed** from a military airfield. It tags them on the scope (`ORB`, `FLT2`, `AAR`, `APP`, `DEP`), draws a line between refuelling and formation partners, notes it on the track card, logs it (`ACT`), and ranks them higher under "most notable".
+- **Replay.** Press `r` to fly the last day near you again on the scope at 600× speed: 24 hours in under three minutes. Every contact follows the path it flew, with trails, tags and activity. A timeline at the bottom shows when traffic came by. `space` pauses, `←` `→` jump 10 minutes (shift: an hour), `<` `>` change speed, and `r` goes back to live, caught up.
 - **Intel.** Press `i` (or run `picket stats`) for 30 days of your sightings log: a bar chart of the busiest hours of the day, a breakdown by weekday, the top types, flags and callsigns that come by, the closest pass ever, and the rare ones. Handy when the sky is often empty and you want to know when to look.
 - **Effects:** a ripple spreads from a contact as the beam paints it: new contacts, rare aircraft, and emergencies (in red). Selecting a track locks corner brackets onto it and draws a dotted bearing line from your home. A contact that drops off the feeds leaves a fading `× LOST` mark where it was last seen.
 - **Day and night:** zoomed out past about 400 NM, the scope draws the day/night line and dims the map on the night side. A corner readout gives the sun's elevation at your AO.
@@ -31,6 +32,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
 
 ![refuelling, a formation and orbits, read from the tracks (demo traffic)](docs/activity.png)
+
+![replaying the last day (demo traffic)](docs/replay.png)
 
 ![the most notable view (demo traffic)](docs/notable.png)
 
@@ -108,6 +111,7 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
 | `i` | intel: 30 days of sightings, busiest hours, top types, flags and callsigns |
+| `r` | replay the last day near you (`space` pause, `←` `→` ±10 min, `<` `>` speed, `r` live) |
 | `e` | most notable: the top contacts up now worldwide, and today's top sightings near you |
 | `b` / `p` / `P` | alert bell / side panel / mask your position (for screenshots) |
 | `?` | help, symbol legend and feed health |
@@ -149,7 +153,7 @@ notify = true           # picket watch: desktop notifications (notify-send on Li
 - **Ships, worldwide:** [aisstream.io](https://aisstream.io)'s live AIS feed. It has to be told which area to send, so picket sends a box made of whole 10-degree squares around the part of the map you're looking at (for example 30–50°N, 90–70°W around Norfolk, Virginia). That's never your position, and with `ais_area = "world"` it's nothing at all.
 - **Ships, northern Baltic:** [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/)'s open AIS feed from Fintraffic, fetched as one list for its whole area, and only while you're looking at the Baltic.
 - **Your location:** coordinates you type never leave your PC. An address or place name is looked up once on OpenStreetMap's [Nominatim](https://nominatim.org), with [Photon](https://photon.komoot.io) as a fallback. Only the result is kept, in your config file, and the header shows just the town.
-- **Sightings log:** kept only on your PC, in `~/.local/state/picket/sightings.jsonl` (readable by you alone). It stores each contact's closest range and bearing from you, never your position, and drops entries after 30 days.
+- **Sightings log and replay trails:** kept only on your PC, in `~/.local/state/picket/` (readable by you alone). The log stores each contact's closest range and bearing from you, and drops entries after 30 days. For the replay, the paths flown within 150 NM of you are kept for 7 days. Those are the aircraft's and ships' positions, never yours, but they do show your area, so don't share the files if that matters to you.
 - **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name.
 
 **What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.

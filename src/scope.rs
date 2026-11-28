@@ -565,7 +565,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     let mut blips: Vec<Blip> = Vec::new();
     for v in &app.visible {
         let Some(t) = app.tracks.get(&v.hex) else { continue };
-        let (pos, bright) = if sweeping {
+        // A replay moves too fast for the beam's paint to keep up: everything shows where it is.
+        let (pos, bright) = if sweeping && app.replay.is_none() {
             match t.painted {
                 Some(p) => (p.pos, ((-(now - p.t) / (period * 0.9)).exp() as f32).max(0.3)),
                 None => continue,

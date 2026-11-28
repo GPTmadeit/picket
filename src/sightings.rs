@@ -121,14 +121,106 @@ impl Sighting {
     }
 }
 
-pub fn path() -> Option<PathBuf> {
+fn state_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("PICKET_STATE_DIR") {
-        return Some(PathBuf::from(d).join("sightings.jsonl"));
+        return Some(PathBuf::from(d));
     }
     if let Some(d) = std::env::var_os("PICKET_CONFIG_DIR") {
-        return Some(PathBuf::from(d).join("sightings.jsonl"));
+        return Some(PathBuf::from(d));
     }
-    dirs::state_dir().or_else(dirs::data_local_dir).map(|d| d.join("picket").join("sightings.jsonl"))
+    dirs::state_dir().or_else(dirs::data_local_dir).map(|d| d.join("picket"))
+}
+
+pub fn path() -> Option<PathBuf> {
+    state_dir().map(|d| d.join("sightings.jsonl"))
+}
+
+/// Where the tracks flown near home are kept, for the replay.
+pub fn trails_path() -> Option<PathBuf> {
+    state_dir().map(|d| d.join("trails.jsonl"))
+}
+
+/// Trails are kept a week; the replay looks back a day.
+pub const TRAIL_KEEP_DAYS: f64 = 7.0;
+/// A breadcrumb at most this often.
+pub const TRAIL_STEP_S: f64 = 20.0;
+
+/// The path a contact flew while it was near home: [unix seconds, lat, lon, altitude ft].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Trail {
+    pub id: String,
+    pub kind: String,
+    pub ident: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    pub role: String,
+    pub pts: Vec<(f64, f64, f64, Option<i32>)>,
+}
+
+impl Trail {
+    pub fn is_sea(&self) -> bool {
+        self.kind == "sea"
+    }
+    pub fn start(&self) -> f64 {
+        self.pts.first().map(|p| p.0).unwrap_or(0.0)
+    }
+    pub fn end(&self) -> f64 {
+        self.pts.last().map(|p| p.0).unwrap_or(0.0)
+    }
+
+    /// Where it was at `t`, interpolated, with ground speed (kt), track and altitude. None
+    /// before it showed up or once it's been gone a minute.
+    pub fn at(&self, t: f64) -> Option<(LatLon, f64, f64, Option<i32>)> {
+        let (first, last) = (self.pts.first()?, self.pts.last()?);
+        if t < first.0 || t > last.0 + 60.0 {
+            return None;
+        }
+        // The segment holding `t`; past the last crumb, the last segment (held at its end).
+        let i = self.pts.partition_point(|p| p.0 <= t).saturating_sub(1).min(self.pts.len().saturating_sub(2));
+        let a = self.pts[i];
+        let b = *self.pts.get(i + 1).unwrap_or(&a);
+        let span = b.0 - a.0;
+        let k = if span > 0.0 { ((t - a.0) / span).clamp(0.0, 1.0) } else { 0.0 };
+        let pa = LatLon::new(a.1, a.2);
+        let pb = LatLon::new(b.1, b.2);
+        let (d, brg) = crate::geo::range_bearing(pa, pb);
+        let pos = if d > 0.0 { crate::geo::destination(pa, brg, d * k) } else { pa };
+        let gs = if span > 0.0 { d / span * 3600.0 } else { 0.0 };
+        let alt = match (a.3, b.3) {
+            (Some(x), Some(y)) => Some((x as f64 + (y - x) as f64 * k) as i32),
+            (x, y) => x.or(y),
+        };
+        Some((pos, gs, brg, alt))
+    }
+}
+
+fn read_trails_file() -> Vec<Trail> {
+    let Some(p) = trails_path() else { return vec![] };
+    let Ok(text) = std::fs::read_to_string(&p) else { return vec![] };
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// Drops trails older than TRAIL_KEEP_DAYS. Run once at start-up.
+pub fn compact_trails(now: f64) {
+    let Some(p) = trails_path() else { return };
+    let all = read_trails_file();
+    let keep: Vec<&Trail> = all.iter().filter(|t| t.end() >= now - TRAIL_KEEP_DAYS * 86400.0).collect();
+    if keep.len() == all.len() {
+        return;
+    }
+    let mut body = String::new();
+    for t in keep {
+        if let Ok(l) = serde_json::to_string(t) {
+            body.push_str(&l);
+            body.push('\n');
+        }
+    }
+    let tmp = p.with_extension("jsonl.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
 }
 
 /// Merges records of the same contact that overlap in time (the scope and `picket watch` may
@@ -179,11 +271,11 @@ pub fn compact(now: f64) {
     }
 }
 
-fn append(done: &[Sighting]) {
+fn append<T: Serialize>(done: &[T], p: Option<PathBuf>) {
     if done.is_empty() {
         return;
     }
-    let Some(p) = path() else { return };
+    let Some(p) = p else { return };
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -216,11 +308,14 @@ pub struct Recorder {
     pub read: bool,
     /// Finished this run, newest last (also in the file).
     pub closed: Vec<Sighting>,
+    /// The paths flown by the open sightings, and the finished ones from this run.
+    pub trails: HashMap<String, Trail>,
+    pub trails_closed: Vec<Trail>,
 }
 
 impl Recorder {
     pub fn new(radius_nm: f64, write: bool) -> Recorder {
-        Recorder { open: HashMap::new(), radius_nm, write, read: write, closed: vec![] }
+        Recorder { open: HashMap::new(), radius_nm, write, read: write, closed: vec![], trails: HashMap::new(), trails_closed: vec![] }
     }
 
     /// Notes where `t` is now. Returns true if this starts a new sighting.
@@ -233,6 +328,20 @@ impl Recorder {
             return false;
         }
         let key = t.c.hex.clone();
+        let tr = self.trails.entry(key.clone()).or_insert_with(|| Trail {
+            id: t.c.hex.clone(),
+            kind: if t.is_sea() { "sea".into() } else { "air".into() },
+            ident: t.c.short_ident(),
+            typ: if t.is_sea() { None } else { t.c.icao_type.clone() },
+            desc: t.c.desc.clone(),
+            role: t.info.role.code().into(),
+            pts: vec![],
+        });
+        if tr.pts.last().is_none_or(|p| now - p.0 >= TRAIL_STEP_S) {
+            let r4 = |v: f64| (v * 1e4).round() / 1e4;
+            tr.pts.push((now.round(), r4(pos.lat), r4(pos.lon), t.alt_ft()));
+            tr.ident = t.c.short_ident();
+        }
         match self.open.get_mut(&key) {
             Some(s) => {
                 s.observe(t, range, brg, now);
@@ -247,21 +356,43 @@ impl Recorder {
 
     /// Ends sightings that have gone quiet. Returns them.
     pub fn tick(&mut self, now: f64) -> Vec<Sighting> {
-        let done: Vec<String> = self.open.iter().filter(|(_, s)| now - s.last > GAP_S).map(|(k, _)| k.clone()).collect();
-        let done: Vec<Sighting> = done.iter().filter_map(|k| self.open.remove(k)).collect();
+        let keys: Vec<String> = self.open.iter().filter(|(_, s)| now - s.last > GAP_S).map(|(k, _)| k.clone()).collect();
+        let done: Vec<Sighting> = keys.iter().filter_map(|k| self.open.remove(k)).collect();
+        let trails: Vec<Trail> = keys.iter().filter_map(|k| self.trails.remove(k)).collect();
+        self.finish_trails(trails);
         self.finish(done)
     }
 
     /// Ends every open sighting (on quit, or when home moves).
     pub fn close_all(&mut self) -> Vec<Sighting> {
         let done: Vec<Sighting> = self.open.drain().map(|(_, s)| s).collect();
+        let trails: Vec<Trail> = self.trails.drain().map(|(_, t)| t).collect();
+        self.finish_trails(trails);
         self.finish(done)
+    }
+
+    fn finish_trails(&mut self, done: Vec<Trail>) {
+        let done: Vec<Trail> = done.into_iter().filter(|t| t.pts.len() >= 2).collect();
+        if self.write {
+            append(&done, trails_path());
+        }
+        self.trails_closed.extend(done);
+        let excess = self.trails_closed.len().saturating_sub(300);
+        self.trails_closed.drain(..excess);
+    }
+
+    /// The trails for the replay: from the file (or this run) plus those still being flown.
+    pub fn trails_since(&self, since: f64) -> Vec<Trail> {
+        let mut v: Vec<Trail> = if self.read { read_trails_file() } else { self.trails_closed.clone() };
+        v.extend(self.trails.values().filter(|t| !t.pts.is_empty()).cloned());
+        v.retain(|t| t.end() >= since);
+        v
     }
 
     fn finish(&mut self, mut done: Vec<Sighting>) -> Vec<Sighting> {
         done.sort_by(|a, b| a.last.total_cmp(&b.last));
         if self.write {
-            append(&done);
+            append(&done, path());
         }
         self.closed.extend(done.iter().cloned());
         let excess = self.closed.len().saturating_sub(500);
@@ -311,6 +442,20 @@ mod tests {
         assert_eq!(v[0].first, 5000.0, "newest first");
         let m = v.iter().find(|x| x.id == "ae0001" && x.first == 0.0).expect("merged visit");
         assert_eq!((m.last, m.min_nm, m.typ.as_deref()), (900.0, 12.0, Some("C17")));
+    }
+
+    #[test]
+    fn trails_interpolate_between_breadcrumbs() {
+        let t = Trail { id: "x".into(), kind: "air".into(), ident: "X".into(), typ: None, desc: None, role: "MIL".into(), pts: vec![(0.0, 0.0, 0.0, Some(1000)), (60.0, 0.0, 0.1, Some(2000))] };
+        let (p, gs, trk, alt) = t.at(30.0).unwrap();
+        assert!((p.lon - 0.05).abs() < 1e-3 && p.lat.abs() < 1e-6, "{p:?}");
+        assert!((gs - 360.0).abs() < 5.0, "6 NM a minute is 360 kt: {gs}");
+        assert!((trk - 90.0).abs() < 0.5);
+        assert_eq!(alt, Some(1500));
+        assert!(t.at(-1.0).is_none());
+        let (p, gs, _, _) = t.at(100.0).expect("held a minute after the last crumb");
+        assert!((p.lon - 0.1).abs() < 1e-3 && gs > 300.0, "held at the end, still moving: {p:?} {gs}");
+        assert!(t.at(121.0).is_none());
     }
 
     #[test]

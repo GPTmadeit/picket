@@ -13,6 +13,7 @@ mod mgrs;
 mod milinfo;
 mod naval;
 mod rank;
+mod replay;
 mod scope;
 mod ships;
 mod sightings;
@@ -129,7 +130,7 @@ enum Cmd {
         /// Select the nth track in range
         #[arg(long)]
         select: Option<usize>,
-        /// Show an overlay: help, layers, goto, intro, notable, stats
+        /// Show an overlay: help, layers, goto, intro, notable, stats, replay
         #[arg(long)]
         overlay: Option<String>,
         /// Physical width/height of one dot
@@ -287,6 +288,7 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     }
     if !demo {
         sightings::compact(now());
+        sightings::compact_trails(now());
     }
     let aspect = dot_aspect(&cfg);
     let mut app = App::new(cfg, map, demo, now(), Some(tx));
@@ -780,6 +782,20 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
         Some("stats") => app::Overlay::Stats,
         _ => app::Overlay::None,
     };
+    if overlay == Some("replay") {
+        // Into the replay, a third of the way through the recording, then a few seconds of it.
+        app.overlay = app::Overlay::None;
+        app.start_replay();
+        if let Some(r) = &mut app.replay {
+            let span = r.end - r.start;
+            r.seek(span / 3.0);
+        }
+        for _ in 0..20 {
+            app.update(1.0 / fps, t);
+            buf.reset();
+            ui::draw_buf(&mut buf, area, &mut app);
+        }
+    }
     app.refresh_history(t);
     buf.reset();
     ui::draw_buf(&mut buf, area, &mut app);

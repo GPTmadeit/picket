@@ -50,6 +50,7 @@ pub fn run(cfg: Config, all: bool) -> Result<()> {
         bail!("no location yet: run `picket --at \"your town\" watch`, or start picket once and set it");
     };
     sightings::compact(now());
+    sightings::compact_trails(now());
     let notify_on = cfg.notify;
     let map = mapdata::load()?;
     let (tx, rx) = mpsc::channel::<Msg>();
