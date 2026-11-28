@@ -20,7 +20,7 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 - **Intel.** Press `i` (or run `picket stats`) for 30 days of your sightings log: a bar chart of the busiest hours of the day, a breakdown by weekday, the top types, flags and callsigns that come by, the closest pass ever, and the rare ones. Handy when the sky is often empty and you want to know when to look.
 - **Effects:** a ripple spreads from a contact as the beam paints it: new contacts, rare aircraft, and emergencies (in red). Selecting a track locks corner brackets onto it and draws a dotted bearing line from your home. A contact that drops off the feeds leaves a fading `× LOST` mark where it was last seen.
 - **Day and night:** zoomed out past about 400 NM, the scope draws the day/night line and dims the map on the night side. A corner readout gives the sun's elevation at your AO.
-- **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
+- **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Land is filled with a faint tint, like a chart. Cities and about 1,500 military airfields are labelled as you zoom in, and about 800 US military installations (Army, Navy, Air Force, Marine Corps, Guard and Reserve) show as a small `▪`. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
 - **Zoom** from 2 NM out to 5,000 NM with smooth easing. **Pan** with the arrow keys or by dragging. **Follow** a track to keep it centred.
 - **A track card** for the selected aircraft. It shows callsign, type, registration, country of registration, operator, altitude and climb, selected altitude, speed and Mach, squawk, data source and age, range and bearing from you, closest point of approach, position in lat/lon and MGRS, and an altitude profile. For a ship, it shows the name, MMSI, radio call sign, flag, service, AIS ship type, navigational status, length and beam, speed, course and heading, and destination.
 - **Alerts** when traffic comes inside your alert radius (25 NM by default) or squawks 7500, 7600 or 7700. Each one gets a banner, an entry in the log and, if you want, the terminal bell.
@@ -32,6 +32,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
 
 ![refuelling, a formation and orbits, read from the tracks (demo traffic)](docs/activity.png)
+
+![filled land, phosphor bloom and US installations at 1,200 NM (demo traffic)](docs/look.png)
 
 ![replaying the last day (demo traffic)](docs/replay.png)
 
@@ -106,7 +108,7 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 | `/` | filter tracks by callsign or ship name, type, role, country, registration, operator, or `AIR` / `SEA` (`K35R`, `HEL`, `NAV`, `GB`…) |
 | `a` | enter your aisstream.io key (ships worldwide) |
 | `l` | data tags: full, brief, off |
-| `m` | map layers: coastlines, borders, states, cities, airfields, rings, trails, vectors, and aircraft or ships on or off |
+| `m` | map layers: coastlines, borders, states, cities, airfields, US installations, rings, trails, vectors, and aircraft or ships on or off; plus the look (filled land, CRT face, height colours, effects, day/night) |
 | `s`, `<` `>` | sweep on or off; slower or faster |
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
@@ -123,7 +125,7 @@ A tag reads `CALLSIGN TYPE` over `ALT ↑↓ SPEED`. Altitude is in hundreds of 
 
 A ship's tag reads `NAME ROLE` over its speed (or `MOR` moored, `ANC` at anchor). Ship symbols: `◪` navy, `◩` coast guard, `◨` naval auxiliary (USNS, RFA…), `◫` other military vessel (AIS type 35). Ships take on the theme's second colour so they stand apart from aircraft.
 
-`⌂` is you, `⊕` is a military airfield, `×` marks a contact just lost, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
+`⌂` is you, `⊕` is a military airfield, `▪` a US military installation, `×` marks a contact just lost, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
 
 ## Settings
 
@@ -143,7 +145,10 @@ ais_area = "view"       # "world" asks aisstream for everything (more data, says
 log_radius_nm = 150     # sightings log radius; 0 turns the log off
 notable_alerts = true   # RARE alerts for strategic and VIP aircraft
 daynight = true         # day/night line and night shading on wide views
-effects = true          # ripples, lock-on brackets, lost-contact marks
+effects = true          # ripples, lock-on brackets, lost-contact marks, blip bloom
+land_fill = true        # land filled with a faint tint (truecolor terminals)
+crt = true              # scope face lit from the centre, faint scanlines
+alt_colors = true       # trails coloured by altitude, low warm to high cool
 notify = true           # picket watch: desktop notifications (notify-send on Linux, Notification Center on macOS)
 ```
 
@@ -154,7 +159,7 @@ notify = true           # picket watch: desktop notifications (notify-send on Li
 - **Ships, northern Baltic:** [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/)'s open AIS feed from Fintraffic, fetched as one list for its whole area, and only while you're looking at the Baltic.
 - **Your location:** coordinates you type never leave your PC. An address or place name is looked up once on OpenStreetMap's [Nominatim](https://nominatim.org), with [Photon](https://photon.komoot.io) as a fallback. Only the result is kept, in your config file, and the header shows just the town.
 - **Sightings log and replay trails:** kept only on your PC, in `~/.local/state/picket/` (readable by you alone). The log stores each contact's closest range and bearing from you, and drops entries after 30 days. For the replay, the paths flown within 150 NM of you are kept for 7 days. Those are the aircraft's and ships' positions, never yours, but they do show your area, so don't share the files if that matters to you.
-- **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name.
+- **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name. US installations come from the Department of Defense's MIRTA dataset as published by the Bureau of Transportation Statistics ([NTAD Military Bases](https://geodata.bts.gov/datasets/usdot::military-bases), public domain).
 
 **What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.
 
@@ -165,7 +170,7 @@ cargo build --release
 ./target/release/picket demo
 ```
 
-`tools/build_map.py` rebuilds `assets/world.bin.gz` from Natural Earth and OurAirports. It downloads them into `map-src/` the first time.
+`tools/build_map.py` rebuilds `assets/world.bin.gz` from Natural Earth, OurAirports and the NTAD installations list. It downloads them into `map-src/` the first time.
 
 ## Credits
 

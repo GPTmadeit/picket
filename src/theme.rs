@@ -17,6 +17,11 @@ pub fn detect_truecolor() {
     TRUECOLOR.store(yes || !old, Ordering::Relaxed);
 }
 
+/// Whether the terminal shows 24-bit colour (the subtle tints need it).
+pub fn truecolor() -> bool {
+    TRUECOLOR.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 

@@ -5,6 +5,8 @@ Sources (both public domain):
   * Natural Earth 1:10m and 1:50m vectors: coastlines, lakes, country borders, state and
     province lines, populated places.  https://www.naturalearthdata.com
   * OurAirports: airfields, filtered down to military ones by name.  https://ourairports.com
+  * US DoD MIRTA (Military Installations, Ranges and Training Areas), as published by the
+    Bureau of Transportation Statistics in NTAD "Military Bases": one point per US installation.
 
 Usage:
   python3 -I tools/build_map.py [--src DIR] [--out assets/world.bin.gz]
@@ -25,6 +27,7 @@ import urllib.request
 
 NE_URL = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/{}.geojson"
 AIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
+INSTALLATIONS_URL = "https://services.arcgis.com/xOi1kZaI0eWDREZv/arcgis/rest/services/NTAD_Military_Bases/FeatureServer/0/query"
 
 # id, Natural Earth file, geometry kind. Ids 1-9 are the detailed set, 11-19 the overview set.
 LAYERS = [
@@ -37,11 +40,23 @@ LAYERS = [
     (13, "ne_50m_admin_1_states_provinces_lines", "line"),
     (14, "ne_50m_lakes", "poly"),
 ]
+# Land, for filling: polygons cut into tiles of this many degrees, so the scope only has to fill
+# the tiles in view. id, Natural Earth file, tile size.
+LAND = [
+    (5, "ne_10m_land", 5),
+    (15, "ne_50m_land", 10),
+]
 PLACES = "ne_10m_populated_places_simple"
 
 Q = 10_000  # coordinates are stored in units of 1e-4 degree (about 11 m)
 
-KIND_CITY, KIND_CAPITAL, KIND_AIRBASE, KIND_HELIPORT = 0, 1, 2, 3
+KIND_CITY, KIND_CAPITAL, KIND_AIRBASE, KIND_HELIPORT, KIND_INSTALLATION = 0, 1, 2, 3, 4
+# MIRTA reporting component -> the short service name kept as the place's ident.
+COMPONENTS = {
+    "usa": "ARMY", "usar": "USAR", "armyNationalGuard": "ARNG", "usaf": "USAF", "afr": "AFR",
+    "airNationalGuard": "ANG", "usn": "USN", "usnr": "USNR", "usmc": "USMC", "usmcr": "USMCR",
+    "whs": "WHS", "other": "DOD",
+}
 
 # Military airfields are picked by name. Phrases match in any case; acronyms only in capitals,
 # so the Portuguese word "nas" or a "Raf" surname doesn't count.
@@ -162,6 +177,94 @@ def encode_layer(layer_id, path, kind):
     return head + bytes(body)
 
 
+def clip_half(ring, axis, value, keep_above):
+    """Sutherland-Hodgman against one axis-aligned half-plane. ring: list of (lon, lat)."""
+    out = []
+    n = len(ring)
+    if n == 0:
+        return out
+    inside = (lambda p: p[axis] >= value) if keep_above else (lambda p: p[axis] <= value)
+    prev = ring[-1]
+    for cur in ring:
+        a, b = inside(prev), inside(cur)
+        if a != b:
+            t = (value - prev[axis]) / (cur[axis] - prev[axis])
+            x = prev[0] + (cur[0] - prev[0]) * t
+            y = prev[1] + (cur[1] - prev[1]) * t
+            out.append((value, y) if axis == 0 else (x, value))
+        if b:
+            out.append(cur)
+        prev = cur
+    return out
+
+
+def densify(ring, step=0.5):
+    """Long straight edges (tile borders) get extra points so they stay straight-ish after the
+    scope's azimuthal projection bends them."""
+    out = []
+    for i, p in enumerate(ring):
+        q = ring[(i + 1) % len(ring)]
+        out.append(p)
+        d = max(abs(q[0] - p[0]), abs(q[1] - p[1]))
+        if d > step:
+            k = int(d / step)
+            for j in range(1, k + 1):
+                f = j / (k + 1)
+                out.append((p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f))
+    return out
+
+
+def tile_rings(rings, size):
+    """Cuts rings into size x size degree tiles: columns first, then rows within each column."""
+    import math
+    out = []
+    for ring in rings:
+        ring = [(pt[0], pt[1]) for pt in ring]
+        if len(ring) > 1 and ring[0] == ring[-1]:
+            ring = ring[:-1]
+        if len(ring) < 3:
+            continue
+        lons = [p[0] for p in ring]
+        lats = [p[1] for p in ring]
+        c0, c1 = math.floor(min(lons) / size), math.floor(max(lons) / size)
+        r0, r1 = math.floor(min(lats) / size), math.floor(max(lats) / size)
+        for c in range(c0, c1 + 1):
+            col = ring if c0 == c1 else clip_half(clip_half(ring, 0, c * size, True), 0, (c + 1) * size, False)
+            if len(col) < 3:
+                continue
+            for r in range(r0, r1 + 1):
+                cell = col if r0 == r1 else clip_half(clip_half(col, 1, r * size, True), 1, (r + 1) * size, False)
+                if len(cell) >= 3:
+                    out.append(densify(cell))
+    return out
+
+
+def encode_land(layer_id, path, size):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    rings = [r for feat in data["features"] for r in lines_of(feat.get("geometry"), "poly")]
+    tiles = tile_rings(rings, size)
+    body = bytearray()
+    npts = 0
+    nlines = 0
+    for ring in tiles:
+        q = quantize(ring + [ring[0]])
+        if len(q) < 4:
+            continue
+        nlines += 1
+        varint(body, len(q))
+        body.append(0)
+        plat, plon = 0, 0
+        for lat, lon in q:
+            varint(body, zigzag(lat - plat))
+            varint(body, zigzag(lon - plon))
+            plat, plon = lat, lon
+        npts += len(q)
+    head = struct.pack("<BII", layer_id, nlines, npts)
+    print(f"layer {layer_id:2d} {os.path.basename(path):48s} {nlines:6d} tiles {npts:8d} points {len(body)/1e6:6.2f} MB", file=sys.stderr)
+    return head + bytes(body)
+
+
 def short_name(name):
     s = re.sub(r"\s*\(.*?\)", "", name)
     s = s.split(" / ")[0]
@@ -209,6 +312,68 @@ def airbases(path):
     return out
 
 
+def fetch_installations(src):
+    """Saves the MIRTA installations as one JSON list of {name, component, status, lat, lon}."""
+    path = os.path.join(src, "installations.json")
+    if os.path.exists(path):
+        return path
+    from urllib.parse import urlencode
+
+    def query(**kw):
+        q = {"where": "1=1", "outSR": "4326", "f": "json", "resultOffset": 0}
+        q.update(kw)
+        feats = []
+        while True:
+            print(f"downloading {INSTALLATIONS_URL} (offset {q['resultOffset']})", file=sys.stderr)
+            with urllib.request.urlopen(INSTALLATIONS_URL + "?" + urlencode(q), timeout=120) as r:
+                d = json.load(r)
+            if "error" in d:
+                raise SystemExit(f"installations: {d['error']}")
+            feats += d["features"]
+            if not d.get("exceededTransferLimit"):
+                return feats
+            q["resultOffset"] += len(d["features"])
+
+    fields = "OBJECTID,siteName,siteReportingComponent,siteOperationalStatus"
+    feats = query(outFields=fields, returnCentroid="true", returnGeometry="false")
+    missing = [f["attributes"]["OBJECTID"] for f in feats if not f.get("centroid")]
+    shapes = {}
+    if missing:
+        # No centroid from the server: average the outline's vertices instead.
+        ids = ",".join(map(str, missing))
+        for f in query(where=f"OBJECTID IN ({ids})", outFields="OBJECTID", returnGeometry="true", maxAllowableOffset="0.01"):
+            pts = [p for ring in (f.get("geometry") or {}).get("rings", []) for p in ring]
+            if pts:
+                shapes[f["attributes"]["OBJECTID"]] = (sum(p[1] for p in pts) / len(pts), sum(p[0] for p in pts) / len(pts))
+    out = []
+    for f in feats:
+        a = f["attributes"]
+        if f.get("centroid"):
+            lat, lon = f["centroid"]["y"], f["centroid"]["x"]
+        elif a["OBJECTID"] in shapes:
+            lat, lon = shapes[a["OBJECTID"]]
+        else:
+            continue
+        out.append({"name": a["siteName"] or "", "component": a["siteReportingComponent"] or "", "status": a["siteOperationalStatus"] or "", "lat": lat, "lon": lon})
+    out.sort(key=lambda r: (r["name"], r["lat"], r["lon"]))
+    with open(path + ".part", "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=0)
+    os.replace(path + ".part", path)
+    return path
+
+
+def installations(path):
+    with open(path, encoding="utf-8") as f:
+        rows = json.load(f)
+    out = []
+    for r in rows:
+        # Closed and excess sites are gone; caretaker and semi-active ones still stand.
+        if r["status"] in ("clsd", "excs"):
+            continue
+        out.append((KIND_INSTALLATION, 0, float(r["lat"]), float(r["lon"]), r["name"].strip(), COMPONENTS.get(r["component"], "DOD")))
+    return out
+
+
 def encode_places(places):
     body = bytearray()
     for kind, rank, lat, lon, name, ident in places:
@@ -227,15 +392,19 @@ def main():
     os.makedirs(args.src, exist_ok=True)
 
     blob = bytearray(b"PKTMAP\x02\x00")
-    blob += struct.pack("<I", len(LAYERS))
+    blob += struct.pack("<I", len(LAYERS) + len(LAND))
     for layer_id, name, kind in LAYERS:
         path = fetch(args.src, name + ".geojson", NE_URL.format(name))
         blob += encode_layer(layer_id, path, kind)
+    for layer_id, name, size in LAND:
+        path = fetch(args.src, name + ".geojson", NE_URL.format(name))
+        blob += encode_land(layer_id, path, size)
 
     places = cities(fetch(args.src, PLACES + ".geojson", NE_URL.format(PLACES)))
     bases = airbases(fetch(args.src, "airports.csv", AIRPORTS_URL))
-    print(f"places: {len(places)} cities, {len(bases)} military airfields", file=sys.stderr)
-    blob += encode_places(places + bases)
+    sites = installations(fetch_installations(args.src))
+    print(f"places: {len(places)} cities, {len(bases)} military airfields, {len(sites)} US installations", file=sys.stderr)
+    blob += encode_places(places + bases + sites)
 
     with open(args.out, "wb") as f:
         # mtime=0 keeps the output identical for identical input.

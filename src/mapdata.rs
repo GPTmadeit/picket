@@ -6,6 +6,9 @@
 //! Earth's min_zoom x 10: the web-map zoom at which the line starts to show), then zigzag-varint
 //! deltas of (lat, lon) in 1e-4 degree. Then u32 place count, and per place u8 kind, u8 rank,
 //! i32 lat and lon in 1e-5 degree, and two u8-length-prefixed UTF-8 strings (name, ident).
+//!
+//! Layers 5 and 15 are land, for filling: closed rings, cut into 5° (detailed) or 10° tiles so
+//! only the tiles in view need filling. Each ring is filled even-odd and the rings XOR together.
 
 use anyhow::{Context, Result, bail};
 use std::io::Read;
@@ -21,6 +24,7 @@ pub enum Kind {
     Border,
     State,
     Lake,
+    Land,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +44,8 @@ pub struct Layer {
     /// (lat, lon) in degrees.
     pub pts: Vec<[f32; 2]>,
     pub chunks: Vec<Chunk>,
+    /// Each whole line (ring) with its bounding box, for filling.
+    pub lines: Vec<Chunk>,
 }
 
 impl Layer {
@@ -54,6 +60,8 @@ pub enum PlaceKind {
     Capital,
     Airbase,
     Heliport,
+    /// A US military installation (DoD MIRTA); `ident` is the service.
+    Installation,
 }
 
 #[derive(Clone, Debug)]
@@ -69,8 +77,8 @@ pub struct Place {
 
 pub struct MapData {
     /// Indexed by `Kind as usize`.
-    pub detail: [Layer; 4],
-    pub overview: [Layer; 4],
+    pub detail: [Layer; 5],
+    pub overview: [Layer; 5],
     pub places: Vec<Place>,
 }
 
@@ -128,6 +136,14 @@ impl<'a> Reader<'a> {
 
 fn push_chunks(layer: &mut Layer, line_start: usize, min_zoom: u8) {
     let end = layer.pts.len();
+    let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for p in &layer.pts[line_start..end] {
+        a = a.min(p[0]);
+        b = b.max(p[0]);
+        c = c.min(p[1]);
+        d = d.max(p[1]);
+    }
+    layer.lines.push(Chunk { start: line_start as u32, len: (end - line_start) as u32, min_lat: a, max_lat: b, min_lon: c, max_lon: d, min_zoom });
     let mut s = line_start;
     while s + 1 < end {
         let e = (s + CHUNK).min(end);
@@ -150,16 +166,16 @@ pub fn decode(raw: &[u8]) -> Result<MapData> {
     if r.take(8)? != b"PKTMAP\x02\x00" {
         bail!("not a picket map file");
     }
-    let mut detail: [Layer; 4] = Default::default();
-    let mut overview: [Layer; 4] = Default::default();
+    let mut detail: [Layer; 5] = Default::default();
+    let mut overview: [Layer; 5] = Default::default();
     let layers = r.u32()?;
     for _ in 0..layers {
         let id = r.u8()?;
         let lines = r.u32()?;
         let points = r.u32()?;
         let slot = match id {
-            1..=4 => &mut detail[id as usize - 1],
-            11..=14 => &mut overview[id as usize - 11],
+            1..=5 => &mut detail[id as usize - 1],
+            11..=15 => &mut overview[id as usize - 11],
             _ => bail!("unknown map layer {id}"),
         };
         slot.pts.reserve(points as usize);
@@ -183,6 +199,7 @@ pub fn decode(raw: &[u8]) -> Result<MapData> {
             0 => PlaceKind::City,
             1 => PlaceKind::Capital,
             2 => PlaceKind::Airbase,
+            4 => PlaceKind::Installation,
             _ => PlaceKind::Heliport,
         };
         let rank = r.u8()?;
@@ -211,7 +228,7 @@ mod tests {
     fn built_in_map_loads_with_every_layer() {
         let m = load().unwrap();
         for detailed in [true, false] {
-            for k in [Kind::Coast, Kind::Border, Kind::State, Kind::Lake] {
+            for k in [Kind::Coast, Kind::Border, Kind::State, Kind::Lake, Kind::Land] {
                 let l = m.layer(k, detailed);
                 assert!(l.pts.len() > 5_000, "{k:?} detailed={detailed} has {} points", l.pts.len());
                 assert!(l.chunks.iter().all(|c| c.len >= 2 && c.len as usize <= CHUNK));
@@ -225,6 +242,15 @@ mod tests {
         let near = |lat: f32, lon: f32| states.chunks.iter().filter(|c| (c.min_lat - lat).abs() < 1.0 && (c.min_lon - lon).abs() < 1.0).map(|c| c.min_zoom).collect::<Vec<_>>();
         assert!(near(41.0, -104.0).iter().all(|&z| z <= 30), "Colorado/Wyoming");
         assert!(near(52.5, -1.9).iter().any(|&z| z >= 80), "English Midlands");
+        // US installations: hundreds, all in US states and territories, each with a service.
+        let sites: Vec<_> = m.places.iter().filter(|p| p.kind == PlaceKind::Installation).collect();
+        assert!(sites.len() > 500, "{} installations", sites.len());
+        assert!(sites.iter().all(|p| !p.ident.is_empty() && p.lat > 10.0 && p.lat < 72.0));
+        assert!(sites.iter().any(|p| p.name.contains("Fort Carson")));
+        // Land tiles stay inside their tile.
+        let land = m.layer(Kind::Land, true);
+        assert!(land.lines.iter().all(|l| l.max_lat - l.min_lat <= 5.01 && l.max_lon - l.min_lon <= 5.01));
+        assert!(land.lines.len() > 1000);
         let ok = m.detail[0].pts.iter().all(|p| p[0].abs() <= 90.0 && p[1].abs() <= 180.0);
         assert!(ok, "coordinates in range");
     }

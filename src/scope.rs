@@ -14,7 +14,7 @@ use std::f64::consts::TAU;
 const BRAILLE: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 /// Degrees behind the beam over which the afterglow falls to 1/e.
 const GLOW_TAU: f32 = 22.0;
-const GLOW_LEVELS: f32 = 9.0;
+const GLOW_LEVELS: f32 = 16.0;
 
 #[derive(Clone, Default)]
 pub struct Dots {
@@ -29,6 +29,16 @@ impl Dots {
         self.h = h;
         self.bits.clear();
         self.bits.resize(w * h, 0);
+    }
+
+    /// The cell a dot falls in, if it's on the canvas.
+    #[inline]
+    fn cell(&self, x: f64, y: f64) -> Option<usize> {
+        if !(x >= 0.0 && y >= 0.0) {
+            return None;
+        }
+        let (px, py) = (x as usize, y as usize);
+        (px < self.w * 2 && py < self.h * 4).then(|| (py >> 2) * self.w + (px >> 1))
     }
 
     #[inline]
@@ -243,6 +253,77 @@ struct Key {
     layers: u16,
 }
 
+/// Fills land into `cov`: per cell, how many of its four sample points (2x2) are on land.
+/// Each tile ring is filled even-odd by scanline, and the rings XOR together, so tiles that
+/// leave the view, holes and islands all come out right.
+fn fill_land(cov: &mut Vec<u8>, g: &Geom, proj: &Projection, layer: &crate::mapdata::Layer, bbox: &GeoBox) {
+    let (w, h) = (g.w as usize, g.h as usize);
+    let (sw, sh) = (w * 2, h * 2);
+    let mut bits = vec![false; sw * sh];
+    let mut xs: Vec<(u32, f32)> = Vec::new();
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for ring in &layer.lines {
+        if !bbox.intersects(ring.min_lat as f64, ring.max_lat as f64, ring.min_lon as f64, ring.max_lon as f64) {
+            continue;
+        }
+        pts.clear();
+        let mut ok = true;
+        for p in layer.points(ring) {
+            match proj.forward(p[0] as f64, p[1] as f64) {
+                // Sample space: one column per dot, one row per two dots.
+                Some((e, n)) => {
+                    let (x, y) = g.px(e, n);
+                    pts.push((x - 0.5, (y - 1.0) / 2.0));
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || pts.len() < 3 {
+            continue;
+        }
+        xs.clear();
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            if a.1 == b.1 {
+                continue;
+            }
+            let (lo, hi) = if a.1 < b.1 { (a.1, b.1) } else { (b.1, a.1) };
+            let r0 = lo.ceil().max(0.0);
+            let r1 = hi.ceil().min(sh as f64);
+            let mut r = r0;
+            while r < r1 {
+                let x = a.0 + (r - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                xs.push((r as u32, x as f32));
+                r += 1.0;
+            }
+        }
+        xs.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        for pair in xs.chunks(2) {
+            let [(row, a), (row2, b)] = pair else { continue };
+            if row != row2 {
+                continue;
+            }
+            let c0 = (a.ceil().max(0.0)) as usize;
+            let c1 = (b.ceil().max(0.0) as usize).min(sw);
+            let base = *row as usize * sw;
+            for c in c0..c1 {
+                bits[base + c] ^= true;
+            }
+        }
+    }
+    cov.clear();
+    cov.resize(w * h, 0);
+    for row in 0..h {
+        for col in 0..w {
+            let (r0, c0) = (row * 2, col * 2);
+            cov[row * w + col] = bits[r0 * sw + c0] as u8 + bits[r0 * sw + c0 + 1] as u8 + bits[(r0 + 1) * sw + c0] as u8 + bits[(r0 + 1) * sw + c0 + 1] as u8;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ScopeCache {
     key: Option<Key>,
@@ -254,6 +335,12 @@ pub struct ScopeCache {
     trail: Dots,
     vector: Dots,
     beam: Dots,
+    /// Per cell, how much of it is land (0-4).
+    land: Vec<u8>,
+    /// Per cell, the altitude of the trail dot drawn there (for altitude colours).
+    trail_alt: Vec<i32>,
+    /// Per cell, blip bloom this frame: strength and colour.
+    bloom: Vec<(f32, Rgb)>,
     /// Ripples from freshly painted contacts, the bearing line to the selected one, and the
     /// day/night line.
     ping: Dots,
@@ -278,7 +365,8 @@ pub struct ScopeCache {
 impl ScopeCache {
     fn ensure_static(&mut self, g: &Geom, proj: &Projection, app: &App) {
         let l = &app.cfg.layers;
-        let bits = [l.coast, l.borders, l.states, l.rings].iter().enumerate().fold(0u16, |acc, (i, on)| acc | ((*on as u16) << i));
+        let fill = l.coast && app.cfg.land_fill && crate::theme::truecolor();
+        let bits = [l.coast, l.borders, l.states, l.rings, fill].iter().enumerate().fold(0u16, |acc, (i, on)| acc | ((*on as u16) << i));
         let key = Key {
             geom: [g.w as u64, g.h as u64, g.aspect.to_bits(), g.range_nm.to_bits(), g.open as u64, 0],
             center: [proj.center.lat.to_bits(), proj.center.lon.to_bits()],
@@ -301,6 +389,12 @@ impl ScopeCache {
         if l.coast {
             raster(&mut self.coast, g, proj, m.layer(Kind::Coast, self.detailed), &bbox, SOLID, zoom10(3.0));
             raster(&mut self.coast, g, proj, m.layer(Kind::Lake, self.detailed), &bbox, SOLID, zoom10(1.0));
+        }
+        if fill {
+            // The detailed land only close in; the overview is plenty for wide views.
+            fill_land(&mut self.land, g, proj, m.layer(Kind::Land, self.detailed), &bbox);
+        } else {
+            self.land.clear();
         }
         if l.borders {
             raster(&mut self.border, g, proj, m.layer(Kind::Border, self.detailed), &bbox, SOLID, zoom10(3.0));
@@ -428,6 +522,13 @@ fn glow_at(sweep: f32, ang: f32, r: f32, open: bool) -> f32 {
     (g * GLOW_LEVELS).floor() / GLOW_LEVELS
 }
 
+/// Low is warm, high is cool: the theme's warning colour at the ground, its blip colour in the
+/// middle, its info colour at 40,000 ft and up.
+fn alt_color(p: &Palette, alt: i32) -> Rgb {
+    let t = (alt.max(0) as f32 / 40_000.0).min(1.0);
+    if t < 0.5 { p.warn.mix(p.blip, t * 2.0) } else { p.blip.mix(p.info, (t - 0.5) * 2.0) }
+}
+
 fn blip_color(p: &Palette, b: f32) -> Rgb {
     if b > 0.72 { p.blip.mix(p.blip_hot, (b - 0.72) / 0.28) } else { p.blip_cold.mix(p.blip, ((b - 0.3) / 0.42).max(0.0)) }
 }
@@ -552,6 +653,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     cache.beam.reset(w, h);
     cache.ping.reset(w, h);
     cache.ping_hot.reset(w, h);
+    cache.trail_alt.clear();
+    cache.trail_alt.resize(w * h, i32::MIN);
+    let rich = crate::theme::truecolor();
+    cache.bloom.clear();
+    cache.bloom.resize(w * h, (0.0, pal.bg));
     cache.lead.reset(w, h);
     let fx = app.cfg.effects;
     cache.ensure_sun(&g, &proj, now, app.cfg.daynight && g.reach_nm() >= 400.0);
@@ -587,6 +693,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
                     let (hx, hy) = g.px(he, hn);
                     if ((hx - last.0) * g.aspect).hypot(hy - last.1) >= 3.0 && g.visible(hx, hy) {
                         cache.trail.set(hx, hy);
+                        if let Some(i) = cache.trail.cell(hx, hy) {
+                            cache.trail_alt[i] = if t.is_sea() { -1 } else { hp.alt.unwrap_or(i32::MIN) };
+                        }
                         last = (hx, hy);
                         dots += 1;
                         if dots >= 10 {
@@ -689,6 +798,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         }
     }
 
+    // Bloom: each blip lights the cells round it a little, like phosphor.
+    if fx && rich {
+        for b in &blips {
+            let c = if b.emergency { pal.alert } else if b.notable { pal.warn } else if b.sea { pal.blip.mix(pal.info, 0.5) } else { pal.blip };
+            let k = if b.stale { 0.3 } else { b.bright.clamp(0.3, 1.0) };
+            for (dx, dy, f) in [(0, 0, 0.32), (-1, 0, 0.14), (1, 0, 0.14), (0, -1, 0.09), (0, 1, 0.09), (-2, 0, 0.05), (2, 0, 0.05), (-1, -1, 0.04), (1, -1, 0.04), (-1, 1, 0.04), (1, 1, 0.04)] {
+                let (cx, cy) = (b.col + dx, b.row + dy);
+                if cx < 0 || cy < 0 || cx >= g.w as i32 || cy >= g.h as i32 {
+                    continue;
+                }
+                let i = cy as usize * w + cx as usize;
+                let add = f * k;
+                let cell = &mut cache.bloom[i];
+                if add > cell.0 {
+                    *cell = (add, c);
+                }
+            }
+        }
+    }
+
     // The beam.
     if sweeping {
         let (s, c) = app.sweep_angle.to_radians().sin_cos();
@@ -698,6 +827,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         line(&mut cache.beam, &g, a, b, SOLID, &mut 0, true);
     }
 
+    let alt_colors = app.cfg.alt_colors;
     // Compose the dot layers into cells.
     let sweep = app.sweep_angle as f32;
     for row in 0..g.h {
@@ -741,8 +871,54 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             // The night side's map lines dim; the sweep still lights them as it passes.
             let map_only = beam | vecb | trail | ping | hot | lead | term == 0 && (border | coast | state) != 0;
             let base = if map_only && dark > 0.0 { base.mix(pal.bg, dark * 0.6) } else { base };
+            // Trails take the colour of the height they were flown at.
+            let base = if alt_colors && trail != 0 && beam | vecb | ping | hot == 0 {
+                match cache.trail_alt[i] {
+                    -1 => pal.trail.mix(pal.info, 0.5),
+                    a if a >= 0 => alt_color(pal, a).mix(pal.bg, 0.25),
+                    _ => base,
+                }
+            } else {
+                base
+            };
             let fg = if beam != 0 { pal.beam } else { base.mix(pal.beam, glow * 0.75) };
-            let bg = if glow > 0.04 { pal.bg.mix(pal.glow, glow * 0.5).color() } else { Color::Reset };
+            let bg = if rich {
+                let r = cache.cell_r[i];
+                let mut b = pal.bg;
+                let mut set = false;
+                if app.cfg.crt && r <= 1.0 {
+                    // The face of the tube: lit a little from the middle, with faint scanlines.
+                    b = b.mix(pal.ring, 0.08 * (1.0 - r * r).max(0.0));
+                    if row % 2 == 1 {
+                        b = b.mix(Rgb(0, 0, 0), 0.22);
+                    }
+                    set = true;
+                }
+                if let Some(&cov) = cache.land.get(i)
+                    && cov > 0
+                    && inside
+                {
+                    b = b.mix(pal.coast, 0.28 * cov as f32 / 4.0);
+                    set = true;
+                }
+                if set && dark > 0.0 {
+                    b = b.mix(pal.bg, dark * 0.45);
+                }
+                if glow > 0.04 {
+                    b = b.mix(pal.glow, glow * 0.5);
+                    set = true;
+                }
+                let (bs, bc) = cache.bloom[i];
+                if bs > 0.01 {
+                    b = b.mix(bc, bs.min(0.45));
+                    set = true;
+                }
+                if set { b.color() } else { Color::Reset }
+            } else if glow > 0.04 {
+                pal.bg.mix(pal.glow, glow * 0.5).color()
+            } else {
+                Color::Reset
+            };
             if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
                 cell.set_char(if bits == 0 { ' ' } else { char::from_u32(0x2800 + bits as u32).unwrap_or(' ') });
                 cell.set_fg(fg.color()).set_bg(bg);
@@ -797,6 +973,20 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         tl.push((format!("SUN {:>+4.0}° {what}", el), if el > -6.0 { pal.text_dim } else { pal.info.mix(pal.text_dim, 0.4) }));
     }
     readout(buf, &mut occ, &tl, false, false);
+    // The altitude colour key, under the top-left readout.
+    if alt_colors && l.trails {
+        let y = tl.len() as i32;
+        let key = "ALT ━━━━━━━━ 40K";
+        let len = key.chars().count() as i32;
+        if occ.free(1, y, len) && clear_of_circle(1, y, len) {
+            put(buf, area, 1, y, "ALT 0", pal.text_dim, false);
+            for k in 0..8 {
+                put(buf, area, 6 + k, y, "━", alt_color(pal, k * 5000 + 2500), false);
+            }
+            put(buf, area, 14, y, " 40K", pal.text_dim, false);
+            occ.mark(1, y, len + 2);
+        }
+    }
     let shown = app.visible.len();
     let sea_in = app.visible.iter().filter(|v| app.tracks.get(&v.hex).is_some_and(|t| t.is_sea())).count();
     let mut tr = vec![(format!("{shown} MIL TRACKS"), pal.text_hi)];
@@ -1030,6 +1220,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         if placed > 70 {
             break;
         }
+        if p.kind == PlaceKind::Installation {
+            continue;
+        }
         let base = matches!(p.kind, PlaceKind::Airbase | PlaceKind::Heliport);
         let wanted = if base {
             l.bases
@@ -1081,6 +1274,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
                 occ.mark(col, row, 1);
             }
             None => {}
+        }
+    }
+
+    // US military installations: a bare icon each, in any cell nothing else has taken.
+    if l.installations {
+        let color = pal.base.mix(pal.bg, 0.2);
+        for p in app.map.places.iter().filter(|p| p.kind == PlaceKind::Installation) {
+            if !bbox.intersects(p.lat, p.lat, p.lon, p.lon) {
+                continue;
+            }
+            let Some((e, n)) = proj.forward(p.lat, p.lon) else { continue };
+            let (x, y) = g.px(e, n);
+            if !g.visible(x, y) {
+                continue;
+            }
+            let (col, row) = ((x / 2.0) as i32, (y / 4.0) as i32);
+            if occ.free(col, row, 1) {
+                put(buf, area, col, row, "▪", color, false);
+                occ.mark(col, row, 1);
+            }
         }
     }
 

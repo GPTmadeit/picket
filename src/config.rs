@@ -26,11 +26,13 @@ pub struct Layers {
     pub vectors: bool,
     pub aircraft: bool,
     pub ships: bool,
+    /// US military installations, as bare icons.
+    pub installations: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true, aircraft: true, ships: true }
+        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true, aircraft: true, ships: true, installations: true }
     }
 }
 
@@ -77,8 +79,14 @@ pub struct Config {
     pub notify: bool,
     /// Wide views shade the night side of the map and draw the day/night line.
     pub daynight: bool,
-    /// Ripples, lock-on brackets and lost-contact ghosts.
+    /// Ripples, lock-on brackets, lost-contact ghosts and blip bloom.
     pub effects: bool,
+    /// Land filled with a faint tint, like a chart.
+    pub land_fill: bool,
+    /// The scope face: lit from the centre, with faint scanlines.
+    pub crt: bool,
+    /// Trails coloured by altitude.
+    pub alt_colors: bool,
 }
 
 impl Default for Config {
@@ -109,6 +117,9 @@ impl Default for Config {
             notify: true,
             daynight: true,
             effects: true,
+            land_fill: true,
+            crt: true,
+            alt_colors: true,
         }
     }
 }

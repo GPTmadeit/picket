@@ -989,7 +989,7 @@ fn stats(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
 }
 
 fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 40, 15);
+    let r = center_box(area, 46, 23);
     frame_box(buf, r, pal, "MAP LAYERS", true);
     let l = &app.cfg.layers;
     let items = [
@@ -1003,15 +1003,32 @@ fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("velocity vectors", l.vectors),
         ("aircraft", l.aircraft),
         ("ships", l.ships),
+        ("US military installations ▪", l.installations),
     ];
     let max = r.right() - 2;
     for (i, (name, on)) in items.iter().enumerate() {
         let y = r.y + 2 + i as u16;
-        let x = text(buf, r.x + 3, y, max, &format!("{} ", (i + 1) % 10), pal.accent, true);
+        let key = if i == 10 { "u".to_string() } else { ((i + 1) % 10).to_string() };
+        let x = text(buf, r.x + 3, y, max, &format!("{key} "), pal.accent, true);
         let x = text(buf, x, y, max, if *on { "[■] " } else { "[ ] " }, if *on { pal.accent } else { pal.text_dim }, true);
         text(buf, x, y, max, name, if *on { pal.text } else { pal.text_dim }, false);
     }
-    text(buf, r.x + 3, r.bottom() - 2, max, "0-9 toggle · any other key closes", pal.text_dim, false);
+    let y0 = r.y + 3 + items.len() as u16;
+    text(buf, r.x + 3, y0, max, "LOOK", pal.text_hi, true);
+    let look = [
+        ('l', "filled land", app.cfg.land_fill),
+        ('c', "CRT face & scanlines", app.cfg.crt),
+        ('h', "trails coloured by height", app.cfg.alt_colors),
+        ('e', "ripples, lock-on, bloom", app.cfg.effects),
+        ('n', "day/night on wide views", app.cfg.daynight),
+    ];
+    for (i, (k, name, on)) in look.iter().enumerate() {
+        let y = y0 + 1 + i as u16;
+        let x = text(buf, r.x + 3, y, max, &format!("{k} "), pal.accent, true);
+        let x = text(buf, x, y, max, if *on { "[■] " } else { "[ ] " }, if *on { pal.accent } else { pal.text_dim }, true);
+        text(buf, x, y, max, name, if *on { pal.text } else { pal.text_dim }, false);
+    }
+    text(buf, r.x + 3, r.bottom() - 2, max, "0-9 / letters toggle · other keys close", pal.text_dim, false);
 }
 
 fn input(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, kind: &InputKind, t: &str, error: Option<&str>) {

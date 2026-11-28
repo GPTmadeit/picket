@@ -1073,6 +1073,12 @@ impl App {
                     KeyCode::Char('8') => l.vectors = !l.vectors,
                     KeyCode::Char('9') => l.aircraft = !l.aircraft,
                     KeyCode::Char('0') => l.ships = !l.ships,
+                    KeyCode::Char('u') => l.installations = !l.installations,
+                    KeyCode::Char('l') => self.cfg.land_fill = !self.cfg.land_fill,
+                    KeyCode::Char('c') => self.cfg.crt = !self.cfg.crt,
+                    KeyCode::Char('h') => self.cfg.alt_colors = !self.cfg.alt_colors,
+                    KeyCode::Char('e') => self.cfg.effects = !self.cfg.effects,
+                    KeyCode::Char('n') => self.cfg.daynight = !self.cfg.daynight,
                     _ => {
                         self.overlay = Overlay::None;
                         return;
