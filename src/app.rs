@@ -133,6 +133,17 @@ pub enum Overlay {
     Notable { since: f64 },
 }
 
+/// Where a contact was when it dropped off the feeds; drawn as a fading mark for a while.
+#[derive(Clone, Debug)]
+pub struct Ghost {
+    pub pos: LatLon,
+    pub ident: String,
+    pub sea: bool,
+    pub t: f64,
+}
+
+pub const GHOST_S: f64 = 90.0;
+
 /// One row of the "most notable up now" ranking.
 #[derive(Clone, Debug)]
 pub struct Top {
@@ -228,6 +239,8 @@ pub struct App {
     pub outbox: Vec<(EvKind, String)>,
     pub headless: bool,
     rank_check: f64,
+    /// Contacts lost recently, for the scope's fading marks.
+    pub ghosts: Vec<Ghost>,
 }
 
 pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
@@ -299,6 +312,7 @@ impl App {
             outbox: vec![],
             headless: false,
             rank_check: 0.0,
+            ghosts: vec![],
             cfg,
         };
         let t = app.cfg.theme.clone();
@@ -584,10 +598,21 @@ impl App {
         }
         if now - self.expire_check > 1.0 {
             self.expire_check = now;
+            let going: std::collections::HashMap<String, (String, bool)> = self
+                .tracks
+                .map
+                .iter()
+                .filter(|(_, t)| now - t.last_listed > crate::tracks::DROP_AFTER_S)
+                .map(|(h, t)| (h.clone(), (t.c.short_ident(), t.is_sea())))
+                .collect();
+            self.ghosts.retain(|g| now - g.t < GHOST_S);
             for ch in self.tracks.expire(now) {
                 if let Change::Lost(hex) = ch {
                     if let Some(i) = self.visible.iter().position(|v| v.hex == hex) {
                         let v = self.visible.remove(i);
+                        if let Some((ident, sea)) = going.get(&hex) {
+                            self.ghosts.push(Ghost { pos: v.pos, ident: ident.clone(), sea: *sea, t: now });
+                        }
                         self.push_log(now, EvKind::Lost, format!("{} LAST {:03.0}°/{:.0}NM", hex.to_uppercase(), v.bearing, v.range));
                     }
                     if self.selected.as_deref() == Some(hex.as_str()) {
@@ -1092,7 +1117,41 @@ mod tests {
         cfg.intro = false;
         cfg.theme = "phosphor".into();
         let map = crate::mapdata::load().unwrap();
-        App::new(cfg, map, false, 1000.0, None)
+        let mut a = App::new(cfg, map, false, 1000.0, None);
+        // Never touch the real sightings log from a test.
+        a.recorder.write = false;
+        a
+    }
+
+    #[test]
+    fn lost_contacts_leave_a_ghost_that_fades_away() {
+        let mut a = app();
+        let home = a.home;
+        a.on_snapshot(snap(vec![contact("gone", geo::destination(home, 90.0, 30.0), 1000.0)]));
+        a.update(0.0, 1000.0);
+        assert_eq!(a.visible.len(), 1);
+        let t = 1000.0 + crate::tracks::DROP_AFTER_S + 2.0;
+        a.update(0.0, t);
+        assert!(a.visible.is_empty());
+        assert_eq!(a.ghosts.len(), 1);
+        assert_eq!(a.ghosts[0].ident, "GONE");
+        a.update(0.0, t + GHOST_S + 2.0);
+        assert!(a.ghosts.is_empty(), "ghosts fade out");
+    }
+
+    #[test]
+    fn notable_aircraft_raise_a_rare_alert_once() {
+        let mut a = app();
+        let home = a.home;
+        let mut c = contact("adfeb7", geo::destination(home, 0.0, 60.0), 1000.0);
+        c.icao_type = Some("E4".into());
+        a.on_snapshot(snap(vec![]));
+        a.on_snapshot(snap(vec![c.clone()]));
+        a.update(0.0, 1000.0);
+        a.update(0.0, 1000.5);
+        let rare = a.log.iter().filter(|l| l.kind == EvKind::Notable).count();
+        assert_eq!(rare, 1, "{:?}", a.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(a.top.first().is_some_and(|t| t.hex == "adfeb7"));
     }
 
     fn contact(hex: &str, pos: LatLon, t: f64) -> Contact {

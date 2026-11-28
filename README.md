@@ -15,6 +15,8 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 - **A sightings log.** Everything that comes within 150 NM of you is logged on your PC, with when, how close and how high. `picket log` shows what passed by while you weren't looking.
 - **`picket watch`** keeps watch without the screen. It logs sightings and sends a desktop notification for traffic near you, emergency squawks and rare aircraft. On Linux, `picket watch --install` runs it in the background whenever you're logged in.
 - **A proper scope.** The sweep paints targets as it passes and they fade until the next turn. History dots show where each aircraft has been, and leaders show where it will be in a few minutes. Every aircraft gets a role symbol: fighter, tanker, transport, ISR, helicopter, trainer, drone and so on.
+- **Effects:** a ripple spreads from a contact as the beam paints it: new contacts, rare aircraft, and emergencies (in red). Selecting a track locks corner brackets onto it and draws a dotted bearing line from your home. A contact that drops off the feeds leaves a fading `× LOST` mark where it was last seen.
+- **Day and night:** zoomed out past about 400 NM, the scope draws the day/night line and dims the map on the night side. A corner readout gives the sun's elevation at your AO.
 - **Maps:** coastlines and lakes, country borders, and dashed state and province lines (from Natural Earth). Cities and about 1,500 military airfields are labelled as you zoom in. Finer boundaries, such as English counties, only appear once you're close enough for them to be useful.
 - **Zoom** from 2 NM out to 5,000 NM with smooth easing. **Pan** with the arrow keys or by dragging. **Follow** a track to keep it centred.
 - **A track card** for the selected aircraft. It shows callsign, type, registration, country of registration, operator, altitude and climb, selected altitude, speed and Mach, squawk, data source and age, range and bearing from you, closest point of approach, position in lat/lon and MGRS, and an altitude profile. For a ship, it shows the name, MMSI, radio call sign, flag, service, AIS ship type, navigational status, length and beam, speed, course and heading, and destination.
@@ -27,6 +29,10 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
 
 ![the most notable view (demo traffic)](docs/notable.png)
+
+| | |
+|---|---|
+| ![lock-on and ripples (demo traffic)](docs/lockon.png) | ![the day/night line at 3,000 NM](docs/daynight.png) |
 
 ![ships and aircraft off Norfolk, Virginia (demo traffic)](docs/ships.png)
 
@@ -107,7 +113,7 @@ A tag reads `CALLSIGN TYPE` over `ALT ↑↓ SPEED`. Altitude is in hundreds of 
 
 A ship's tag reads `NAME ROLE` over its speed (or `MOR` moored, `ANC` at anchor). Ship symbols: `◪` navy, `◩` coast guard, `◨` naval auxiliary (USNS, RFA…), `◫` other military vessel (AIS type 35). Ships take on the theme's second colour so they stand apart from aircraft.
 
-`⌂` is you, `⊕` is a military airfield, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
+`⌂` is you, `⊕` is a military airfield, `×` marks a contact just lost, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
 
 ## Settings
 
@@ -126,6 +132,8 @@ aisstream_key = "…"     # or set PICKET_AISSTREAM_KEY
 ais_area = "view"       # "world" asks aisstream for everything (more data, says nothing about where you look)
 log_radius_nm = 150     # sightings log radius; 0 turns the log off
 notable_alerts = true   # RARE alerts for strategic and VIP aircraft
+daynight = true         # day/night line and night shading on wide views
+effects = true          # ripples, lock-on brackets, lost-contact marks
 notify = true           # picket watch: desktop notifications (notify-send on Linux, Notification Center on macOS)
 ```
 

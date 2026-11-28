@@ -75,6 +75,10 @@ pub struct Config {
     pub notable_alerts: bool,
     /// `picket watch`: desktop notifications as well as printed lines.
     pub notify: bool,
+    /// Wide views shade the night side of the map and draw the day/night line.
+    pub daynight: bool,
+    /// Ripples, lock-on brackets and lost-contact ghosts.
+    pub effects: bool,
 }
 
 impl Default for Config {
@@ -103,6 +107,8 @@ impl Default for Config {
             log_radius_nm: 150.0,
             notable_alerts: true,
             notify: true,
+            daynight: true,
+            effects: true,
         }
     }
 }

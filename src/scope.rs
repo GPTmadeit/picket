@@ -254,6 +254,17 @@ pub struct ScopeCache {
     trail: Dots,
     vector: Dots,
     beam: Dots,
+    /// Ripples from freshly painted contacts, the bearing line to the selected one, and the
+    /// day/night line.
+    ping: Dots,
+    ping_hot: Dots,
+    lead: Dots,
+    term: Dots,
+    /// Per cell, how far into night it is (0 day, 1 night); empty when not shading.
+    night: Vec<f32>,
+    sun_key: Option<[u64; 5]>,
+    /// The track the brackets are locked on, and since when.
+    lock: Option<(String, f64)>,
     cell_ang: Vec<f32>,
     cell_r: Vec<f32>,
     cell_key: Option<[u64; 4]>,
@@ -329,6 +340,51 @@ impl ScopeCache {
                 let f = if g.open { reach_px / g.rx.min(g.ry) } else { 0.97 };
                 let b = (g.cx + g.rx * f * s, g.cy - g.ry * f * c);
                 line(&mut self.ring, g, a, b, SPARSE, &mut 0, true);
+            }
+        }
+    }
+
+    /// The day/night line and the night side's shading, for wide views. Recomputed when the view
+    /// changes or once a minute as the sun moves.
+    fn ensure_sun(&mut self, g: &Geom, proj: &Projection, now: f64, on: bool) {
+        if !on {
+            if self.sun_key.is_some() {
+                self.sun_key = None;
+                self.night.clear();
+                self.term.reset(g.w as usize, g.h as usize);
+            }
+            return;
+        }
+        let key = [g.w as u64 | (g.h as u64) << 16, g.range_nm.to_bits(), proj.center.lat.to_bits(), proj.center.lon.to_bits(), (now / 60.0).floor() as u64 ^ (g.open as u64) << 63];
+        if self.sun_key == Some(key) {
+            return;
+        }
+        self.sun_key = Some(key);
+        let sun = geo::subsolar(now);
+        let (w, h) = (g.w as usize, g.h as usize);
+        self.term.reset(w, h);
+        // The terminator is the great circle 90° from the subsolar point.
+        let mut prev: Option<(f64, f64)> = None;
+        let mut ctr = 0u32;
+        for i in 0..=720 {
+            let p = geo::destination(sun, i as f64 * 0.5, geo::EARTH_RADIUS_NM * std::f64::consts::FRAC_PI_2);
+            let cur = proj.forward(p.lat, p.lon).map(|(e, n)| g.px(e, n));
+            if let (Some(a), Some(b)) = (prev, cur)
+                && (b.0 - a.0).abs() + (b.1 - a.1).abs() < (g.pw + g.ph) * 0.5
+            {
+                line(&mut self.term, g, a, b, DASHED, &mut ctr, true);
+            }
+            prev = cur;
+        }
+        self.night.clear();
+        self.night.reserve(w * h);
+        for row in 0..h {
+            for col in 0..w {
+                let (x, y) = (col as f64 * 2.0 + 1.0, row as f64 * 4.0 + 2.0);
+                let ll = proj.inverse((x - g.cx) / g.sx(), (g.cy - y) / g.sy());
+                // Civil twilight: fully dark once the sun is 6° down.
+                let e = geo::sun_sin_elev(ll, sun);
+                self.night.push(((0.0 - e) / 0.105).clamp(0.0, 1.0) as f32);
             }
         }
     }
@@ -448,6 +504,7 @@ struct Blip {
     selected: bool,
     stale: bool,
     emergency: bool,
+    notable: bool,
     sea: bool,
     sym: char,
     line1: String,
@@ -493,6 +550,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     cache.trail.reset(w, h);
     cache.vector.reset(w, h);
     cache.beam.reset(w, h);
+    cache.ping.reset(w, h);
+    cache.ping_hot.reset(w, h);
+    cache.lead.reset(w, h);
+    let fx = app.cfg.effects;
+    cache.ensure_sun(&g, &proj, now, app.cfg.daynight && g.reach_nm() >= 400.0);
 
     let l = &app.cfg.layers;
     let sweeping = app.cfg.sweep;
@@ -544,6 +606,39 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
                 line(&mut cache.vector, &g, (x, y), g.px(ve, vn), SOLID, &mut 0, true);
             }
         }
+        // A ripple spreads from a contact as the beam paints it: new ones, rare ones and emergencies.
+        let emergency = t.emergency().is_some();
+        if fx
+            && sweeping
+            && let Some(p) = t.painted
+            && (t.notable.is_some() || emergency || now - t.first_seen < 30.0)
+        {
+            let age = now - p.t;
+            if (0.0..1.1).contains(&age) {
+                let k = age / 1.1;
+                let r = 2.0 + k * 9.0;
+                let layer = if emergency { &mut cache.ping_hot } else { &mut cache.ping };
+                let n = (TAU * r * 1.3).ceil() as u32;
+                for i in 0..n {
+                    // Thin the ring out as it fades.
+                    if (i as f64 / n as f64) > 1.0 - k * 0.35 && i % 2 == 1 {
+                        continue;
+                    }
+                    let a = i as f64 / n as f64 * TAU;
+                    let (px, py) = (x + r / g.aspect * a.sin(), y - r * a.cos());
+                    if g.visible(px, py) {
+                        layer.set(px, py);
+                    }
+                }
+            }
+        }
+        // The selected track gets a dotted bearing line from home.
+        if fx
+            && sel == Some(v.hex.as_str())
+            && let Some((he, hn)) = proj.forward(app.home.lat, app.home.lon)
+        {
+            line(&mut cache.lead, &g, g.px(he, hn), (x, y), DOTTED, &mut 0, true);
+        }
         let ident: String = t.c.short_ident().chars().take(8).collect();
         let (line1, line2) = match app.labels {
             LabelMode::Full if t.is_sea() => (
@@ -566,7 +661,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             bright,
             selected: sel == Some(v.hex.as_str()),
             stale: t.is_stale(now),
-            emergency: t.emergency().is_some(),
+            emergency,
+            notable: t.notable.is_some(),
             sea: t.is_sea(),
             sym: t.info.role.symbol(),
             line1,
@@ -591,14 +687,27 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             let (beam, vecb, trail) = (cache.beam.bits[i], cache.vector.bits[i], cache.trail.bits[i]);
             let (border, coast, state) = (cache.border.bits[i], cache.coast.bits[i], cache.state.bits[i]);
             let (bezel, ring) = (cache.bezel.bits[i], cache.ring.bits[i]);
-            let bits = beam | vecb | trail | border | coast | state | bezel | ring;
+            let (ping, hot, lead) = (cache.ping.bits[i], cache.ping_hot.bits[i], cache.lead.bits[i]);
+            let term = if cache.night.is_empty() { 0 } else { cache.term.bits[i] };
+            let inside = g.open || cache.cell_r[i] <= 1.0;
+            let term = if inside { term } else { 0 };
+            let bits = beam | vecb | trail | border | coast | state | bezel | ring | ping | hot | lead | term;
             let glow = if sweeping { glow_at(sweep, cache.cell_ang[i], cache.cell_r[i], g.open) } else { 0.0 };
+            let dark = cache.night.get(i).copied().unwrap_or(0.0);
             let base = if beam != 0 {
                 pal.beam
+            } else if hot != 0 {
+                pal.alert
+            } else if ping != 0 {
+                pal.warn
             } else if vecb != 0 {
                 pal.vector
             } else if trail != 0 {
                 pal.trail
+            } else if lead != 0 {
+                pal.accent.mix(pal.bg, 0.35)
+            } else if term != 0 {
+                pal.warn.mix(pal.bg, 0.45)
             } else if border != 0 {
                 pal.border
             } else if coast != 0 {
@@ -610,6 +719,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             } else {
                 pal.ring
             };
+            // The night side's map lines dim; the sweep still lights them as it passes.
+            let map_only = beam | vecb | trail | ping | hot | lead | term == 0 && (border | coast | state) != 0;
+            let base = if map_only && dark > 0.0 { base.mix(pal.bg, dark * 0.6) } else { base };
             let fg = if beam != 0 { pal.beam } else { base.mix(pal.beam, glow * 0.75) };
             let bg = if glow > 0.04 { pal.bg.mix(pal.glow, glow * 0.5).color() } else { Color::Reset };
             if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
@@ -660,6 +772,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         tl.push((format!("VECTR {:>6}", format!("{:.0} MIN", cache.vector_min)), pal.text_dim));
     }
     tl.push((format!("MAP   {:>6}", if cache.detailed { "1:10M" } else { "1:50M" }), pal.text_dim));
+    if app.cfg.daynight {
+        let el = geo::sun_sin_elev(app.home, geo::subsolar(now)).clamp(-1.0, 1.0).asin().to_degrees();
+        let what = if el > 0.0 { "DAY" } else if el > -6.0 { "DUSK" } else { "NIGHT" };
+        tl.push((format!("SUN {:>+4.0}° {what}", el), if el > -6.0 { pal.text_dim } else { pal.info.mix(pal.text_dim, 0.4) }));
+    }
     readout(buf, &mut occ, &tl, false, false);
     let shown = app.visible.len();
     let sea_in = app.visible.iter().filter(|v| app.tracks.get(&v.hex).is_some_and(|t| t.is_sea())).count();
@@ -730,7 +847,38 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         }
     }
 
+    // Contacts lost lately: a fading × where they were last seen.
+    if fx {
+        for gh in &app.ghosts {
+            let age = ((now - gh.t) / crate::app::GHOST_S).clamp(0.0, 1.0) as f32;
+            let Some((e, n)) = proj.forward(gh.pos.lat, gh.pos.lon) else { continue };
+            let (x, y) = g.px(e, n);
+            if !g.visible(x, y) {
+                continue;
+            }
+            let (col, row) = ((x / 2.0) as i32, (y / 4.0) as i32);
+            let c = pal.text_dim.mix(pal.bg, 0.15 + age * 0.7);
+            let c = if gh.sea { c.mix(pal.info, 0.3) } else { c };
+            if occ.free(col, row, 1) {
+                put(buf, area, col, row, "×", c, false);
+                occ.mark(col, row, 1);
+                let label = format!("{} LOST", gh.ident);
+                let len = label.chars().count() as i32;
+                if occ.free(col + 1, row, len + 1) {
+                    put(buf, area, col + 2, row, &label, c, false);
+                    occ.mark(col + 1, row, len + 1);
+                }
+            }
+        }
+    }
+
     // Blips first (they win every cell), the selected one bracketed.
+    match (&cache.lock, sel) {
+        (Some((h, _)), Some(s)) if h == s => {}
+        (_, Some(s)) => cache.lock = Some((s.to_string(), now)),
+        (_, None) => cache.lock = None,
+    }
+    let lock_k = cache.lock.as_ref().map(|(_, t)| ((now - t) / 0.4).clamp(0.0, 1.0)).unwrap_or(1.0);
     cache.hits.clear();
     blips.sort_by(|a, b| a.bright.total_cmp(&b.bright));
     let blink = (now * 2.0).floor() as i64 % 2 == 0;
@@ -739,6 +887,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             if blink { pal.alert } else { pal.blip_hot }
         } else if b.stale {
             pal.blip_cold.mix(pal.bg, 0.25)
+        } else if b.notable {
+            blip_color(pal, b.bright).mix(pal.warn, 0.65)
         } else {
             blip_color(pal, b.bright)
         };
@@ -747,10 +897,21 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         put(buf, area, b.col, b.row, &b.sym.to_string(), color, b.bright > 0.6 || b.selected);
         occ.mark(b.col, b.row, 1);
         if b.selected {
-            let c = if blink { pal.text_hi } else { pal.accent };
-            put(buf, area, b.col - 1, b.row, "[", c, true);
-            put(buf, area, b.col + 1, b.row, "]", c, true);
-            occ.mark(b.col - 1, b.row, 3);
+            let c = if blink || lock_k < 1.0 { pal.text_hi } else { pal.accent };
+            if fx {
+                // Lock-on: corner brackets close in on the track, then hold.
+                let ease = 1.0 - (1.0 - lock_k).powi(3);
+                let dx = 1 + ((1.0 - ease) * 6.0).round() as i32;
+                let dy = 1 + ((1.0 - ease) * 3.0).round() as i32;
+                for (cx, cy, ch) in [(-dx, -dy, "┌"), (dx, -dy, "┐"), (-dx, dy, "└"), (dx, dy, "┘")] {
+                    put(buf, area, b.col + cx, b.row + cy, ch, c, true);
+                    occ.mark(b.col + cx, b.row + cy, 1);
+                }
+            } else {
+                put(buf, area, b.col - 1, b.row, "[", c, true);
+                put(buf, area, b.col + 1, b.row, "]", c, true);
+                occ.mark(b.col - 1, b.row, 3);
+            }
         }
         cache.hits.push((area.x + b.col.clamp(0, wi - 1) as u16, area.y + b.row.clamp(0, hi - 1) as u16, b.hex.clone()));
     }
@@ -785,6 +946,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             pal.alert
         } else if b.selected {
             pal.text_hi
+        } else if b.notable {
+            pal.warn.mix(pal.bg, (0.75 - b.bright).max(0.0) * 0.5)
         } else {
             pal.label.mix(pal.bg, (0.75 - b.bright).max(0.0) * 0.6)
         };

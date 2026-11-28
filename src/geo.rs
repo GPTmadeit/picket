@@ -102,6 +102,26 @@ impl Projection {
     }
 }
 
+/// Where the sun is overhead at Unix time `t` (a low-precision almanac, good to about 0.1°).
+pub fn subsolar(t: f64) -> LatLon {
+    let d = t / 86400.0 - 10957.5; // days since J2000
+    let g = (357.529 + 0.985_600_28 * d).to_radians();
+    let q = 280.459 + 0.985_647_36 * d;
+    let l = (q + 1.915 * g.sin() + 0.020 * (2.0 * g).sin()).to_radians();
+    let e = (23.439 - 0.000_000_36 * d).to_radians();
+    let dec = (e.sin() * l.sin()).asin();
+    let ra = (e.cos() * l.sin()).atan2(l.cos()).to_degrees();
+    let gmst = (18.697_374_558 + 24.065_709_824_419_08 * d).rem_euclid(24.0) * 15.0;
+    LatLon::new(dec.to_degrees(), normalize_lon(ra - gmst))
+}
+
+/// Sine of the sun's elevation seen from `p`.
+pub fn sun_sin_elev(p: LatLon, sun: LatLon) -> f64 {
+    let (sa, ca) = p.lat.to_radians().sin_cos();
+    let (sb, cb) = sun.lat.to_radians().sin_cos();
+    sa * sb + ca * cb * (p.lon - sun.lon).to_radians().cos()
+}
+
 /// A latitude/longitude box holding every point within some range of a centre.
 #[derive(Clone, Copy, Debug)]
 pub struct GeoBox {
@@ -155,6 +175,17 @@ pub fn fmt_dm(p: LatLon) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sun_is_where_the_almanac_says() {
+        // 2024-06-20 20:51 UTC, the June solstice: overhead near 23.44°N.
+        let s = subsolar(1_718_916_660.0);
+        assert!((s.lat - 23.44).abs() < 0.1, "{s:?}");
+        // 2024-03-20 12:00 UTC, near the equinox: near the equator and the Greenwich meridian.
+        let s = subsolar(1_710_936_000.0);
+        assert!(s.lat.abs() < 0.5 && s.lon.abs() < 3.0, "{s:?}");
+        assert!(sun_sin_elev(s, s) > 0.999);
+    }
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
