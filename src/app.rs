@@ -99,6 +99,14 @@ pub enum InputKind {
     AisKey,
 }
 
+/// The log line for a feed that stopped answering. A rate limit isn't an outage, so it says so.
+fn feed_down_text(name: &str, err: Option<&str>) -> String {
+    match err {
+        Some(e) if e.starts_with("RATE LIMITED") => format!("FEED {name} {e}"),
+        e => format!("FEED {name} DOWN: {}", e.unwrap_or_default()),
+    }
+}
+
 /// Rough regions, for saying where the world's military traffic is when none is near you.
 pub const REGIONS: [&str; 7] = ["N AMERICA", "S AMERICA", "EUROPE", "AFRICA/MIDEAST", "ASIA", "OCEANIA", "OPEN OCEAN"];
 
@@ -470,7 +478,7 @@ impl App {
                 Some(have) => {
                     let was_trying = have.error.as_deref() == Some(crate::ships::CONNECTING);
                     if (have.ok || was_trying) && !st.ok {
-                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {name} DOWN: {}", st.error.clone().unwrap_or_default()) });
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: feed_down_text(&name, st.error.as_deref()) });
                     } else if !have.ok && st.ok && !matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING)) {
                         self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} BACK") });
                     } else if st.ok && !st.idle && (have.idle || matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING))) && st.id.is_sea() {
@@ -479,7 +487,7 @@ impl App {
                 }
                 None => {
                     if !st.ok {
-                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: format!("FEED {name} DOWN: {}", st.error.clone().unwrap_or_default()) });
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: feed_down_text(&name, st.error.as_deref()) });
                     }
                 }
             }

@@ -53,6 +53,15 @@ impl FeedId {
         }
     }
 
+    /// The shortest gap between requests a feed's terms allow. adsb.lol gives each client 500
+    /// requests a day (one per 173 s); adsb.fi asks for no more than one a second.
+    pub fn min_interval(self) -> Duration {
+        match self {
+            FeedId::AdsbLol => Duration::from_secs(180),
+            _ => Duration::ZERO,
+        }
+    }
+
     pub fn bit(self) -> u8 {
         match self {
             FeedId::AdsbFi => 1,
@@ -395,9 +404,65 @@ pub fn agent() -> ureq::Agent {
         .build()
 }
 
-fn fetch(agent: &ureq::Agent, id: FeedId) -> Result<(Vec<Contact>, f64)> {
+/// What a feed's rate-limit headers said: requests left, and seconds until the quota refills.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quota {
+    pub remaining: Option<u64>,
+    pub reset_s: Option<u64>,
+}
+
+impl Quota {
+    fn read(r: &ureq::Response) -> Quota {
+        Quota::from_headers(r.header("x-ratelimit-remaining"), r.header("x-ratelimit-reset").or_else(|| r.header("retry-after")))
+    }
+
+    /// "500, 500;w=86400" style values: the first number is the one that counts.
+    pub fn from_headers(remaining: Option<&str>, reset: Option<&str>) -> Quota {
+        let num = |v: Option<&str>| v.and_then(|v| v.split([',', ';']).next()).and_then(|v| v.trim().parse::<u64>().ok());
+        Quota { remaining: num(remaining), reset_s: num(reset) }
+    }
+
+    /// How long to wait before the next request so the quota lasts until it refills (keeping a
+    /// few requests spare for `picket list` and other copies of picket).
+    pub fn pace(&self) -> Option<Duration> {
+        let (left, reset) = (self.remaining?, self.reset_s?);
+        let usable = left.saturating_sub(10);
+        if usable == 0 {
+            return Some(Duration::from_secs(reset.max(60)));
+        }
+        Some(Duration::from_secs_f64(reset as f64 / usable as f64))
+    }
+}
+
+/// A failed request, and for a 429 how long the feed asked us to stay away.
+#[derive(Debug)]
+pub struct FetchError {
+    pub text: String,
+    pub wait: Option<Duration>,
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+/// "3h05m" / "4m" for a wait.
+pub fn fmt_wait(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 { format!("{}h{:02}m", s / 3600, (s % 3600) / 60) } else { format!("{}m", s.div_ceil(60).max(1)) }
+}
+
+fn fetch(agent: &ureq::Agent, id: FeedId) -> Result<(Vec<Contact>, f64, Quota)> {
     let resp = match agent.get(id.url()).set("Accept", "application/json").call() {
         Ok(r) => r,
+        Err(ureq::Error::Status(429, r)) => {
+            let q = Quota::read(&r);
+            let wait = Duration::from_secs(q.reset_s.unwrap_or(900).clamp(60, 86400));
+            return Err(FetchError { text: format!("RATE LIMITED, BACK IN {}", fmt_wait(wait)), wait: Some(wait) }.into());
+        }
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
             let hint: String = body.chars().take(80).collect();
@@ -405,8 +470,10 @@ fn fetch(agent: &ureq::Agent, id: FeedId) -> Result<(Vec<Contact>, f64)> {
         }
         Err(e) => bail!("{}", short_err(&e.to_string())),
     };
+    let quota = Quota::read(&resp);
     let body = resp.into_string().context("reading the feed")?;
-    parse(&body, id.bit())
+    let (list, at) = parse(&body, id.bit())?;
+    Ok((list, at, quota))
 }
 
 fn short_err(e: &str) -> String {
@@ -421,10 +488,13 @@ pub fn spawn<M: Send + 'static>(feeds: Vec<FeedId>, interval: Duration, stop: Ar
         .spawn(move || {
             let agent = agent();
             let mut state: HashMap<FeedId, (Option<f64>, u32, Instant)> = HashMap::new();
+            // The last good list from a feed polled less often than the others, reused between
+            // its polls so what only it sees doesn't blink out.
+            let mut held: HashMap<FeedId, (Vec<Contact>, Instant)> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
                 let round = Instant::now();
                 let due: Vec<FeedId> = feeds.iter().copied().filter(|f| state.get(f).is_none_or(|s| Instant::now() >= s.2)).collect();
-                let results: Vec<(FeedId, Result<(Vec<Contact>, f64)>, u64)> = std::thread::scope(|sc| {
+                let results: Vec<(FeedId, Result<(Vec<Contact>, f64, Quota)>, u64)> = std::thread::scope(|sc| {
                     let handles: Vec<_> = due
                         .iter()
                         .map(|&id| {
@@ -443,20 +513,37 @@ pub fn spawn<M: Send + 'static>(feeds: Vec<FeedId>, interval: Duration, stop: Ar
                 for (id, r, ms) in results {
                     let st = state.entry(id).or_insert((None, 0, Instant::now()));
                     match r {
-                        Ok((list, at)) => {
+                        Ok((list, at, quota)) => {
                             st.0 = Some(at);
                             st.1 = 0;
-                            st.2 = Instant::now();
-                            statuses.push(FeedStatus { count: list.len(), latency_ms: ms, last_ok: st.0, ..FeedStatus::new(id, true) });
+                            let gap = interval.max(id.min_interval()).max(quota.pace().unwrap_or_default());
+                            st.2 = Instant::now() + gap;
+                            let detail = (gap > interval * 2).then(|| match quota.remaining {
+                                Some(left) => format!("every {}, {left} requests left today", fmt_wait(gap)),
+                                None => format!("every {}", fmt_wait(gap)),
+                            });
+                            statuses.push(FeedStatus { count: list.len(), latency_ms: ms, last_ok: st.0, detail, ..FeedStatus::new(id, true) });
+                            if gap > interval {
+                                held.insert(id, (list.clone(), Instant::now() + gap + Duration::from_secs(60)));
+                            }
                             lists.push(list);
                         }
                         Err(e) => {
-                            // Back off a failing feed: 2, 4, 8 ... intervals, at most two minutes.
+                            let asked = e.downcast_ref::<FetchError>().and_then(|f| f.wait);
+                            // Back off a failing feed: 2, 4, 8 ... intervals, at most two minutes,
+                            // or as long as it asked when it's rate limiting us.
                             st.1 = (st.1 + 1).min(6);
-                            let wait = (interval * (1 << st.1)).min(Duration::from_secs(120));
+                            let wait = asked.unwrap_or_else(|| (interval * (1 << st.1)).min(Duration::from_secs(120))).max(id.min_interval());
                             st.2 = Instant::now() + wait;
+                            held.remove(&id);
                             statuses.push(FeedStatus { latency_ms: ms, error: Some(e.to_string()), last_ok: st.0, ..FeedStatus::new(id, false) });
                         }
+                    }
+                }
+                held.retain(|_, (_, until)| Instant::now() < *until);
+                for (id, (list, _)) in &held {
+                    if !due.contains(id) {
+                        lists.push(list.clone());
                     }
                 }
                 if !statuses.is_empty() && tx.send(wrap(Snapshot { contacts: merge(lists), statuses, at: crate::now(), covers: &[Domain::Air] })).is_err() {
@@ -473,6 +560,22 @@ pub fn spawn<M: Send + 'static>(feeds: Vec<FeedId>, interval: Duration, stop: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotas_pace_requests_to_last_the_day() {
+        let q = Quota::from_headers(Some("500"), Some("86400"));
+        assert_eq!(q, Quota { remaining: Some(500), reset_s: Some(86400) });
+        let p = q.pace().unwrap().as_secs();
+        assert!((176..=181).contains(&p), "{p}");
+        // Running low: spread what's left over the time to the reset.
+        assert_eq!(Quota::from_headers(Some("20"), Some("3600")).pace(), Some(Duration::from_secs(360)));
+        // Used up: wait for the reset.
+        assert_eq!(Quota::from_headers(Some("3"), Some("7200")).pace(), Some(Duration::from_secs(7200)));
+        assert_eq!(Quota::from_headers(None, None).pace(), None);
+        assert_eq!(Quota::from_headers(Some("500, 500;w=86400"), Some(" 73909")).remaining, Some(500));
+        assert_eq!(fmt_wait(Duration::from_secs(11_100)), "3h05m");
+        assert_eq!(FeedId::AdsbLol.min_interval(), Duration::from_secs(180));
+    }
 
     const SAMPLE: &str = r#"{"ac":[
         {"hex":"AE1460","type":"adsb_icao","flight":"RCH871  ","r":"07-7179","t":"C17","dbFlags":1,

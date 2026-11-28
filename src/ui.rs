@@ -225,7 +225,14 @@ fn footer(buf: &mut Buffer, r: Rect, app: &App, pal: &Palette) {
                 status.push(("◌ ".into(), pal.text_dim));
                 continue;
             }
-            let (dot, c) = if s.ok { ("●", pal.accent) } else { ("○", pal.alert) };
+            let limited = s.error.as_deref().is_some_and(|e| e.starts_with("RATE LIMITED"));
+            let (dot, c) = if s.ok {
+                ("●", pal.accent)
+            } else if limited {
+                ("◔", pal.warn)
+            } else {
+                ("○", pal.alert)
+            };
             status.push((format!("{dot} "), c));
         }
         if let Some(t) = app.last_snapshot {
@@ -727,7 +734,10 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         } else {
             let since = st.last_ok.map(|t| format!(", last good {:.0}s ago", (app.now - t).max(0.0))).unwrap_or_default();
             let retry = st.detail.as_ref().map(|d| format!(" · {d}")).unwrap_or_default();
-            (format!("DOWN {}{since}{retry}", st.error.clone().unwrap_or_default()), pal.alert)
+            match st.error.as_deref() {
+                Some(e) if e.starts_with("RATE LIMITED") => (format!("WAIT {e} · daily request limit{since}"), pal.warn),
+                e => (format!("DOWN {}{since}{retry}", e.unwrap_or_default()), pal.alert),
+            }
         };
         let line: String = line.chars().take((max - x) as usize).collect();
         text(buf, x, y, max, &line, c, false);
