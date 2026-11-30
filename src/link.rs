@@ -181,6 +181,8 @@ fn udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 fn open_serial(path: &std::path::Path, baud: u32) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    // Linux wants its B* constants; the BSDs and macOS take the rate itself.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let speed = match baud {
         9600 => libc::B9600,
         19200 => libc::B19200,
@@ -191,6 +193,8 @@ fn open_serial(path: &std::path::Path, baud: u32) -> std::io::Result<std::fs::Fi
         921600 => libc::B921600,
         _ => libc::B115200,
     };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let speed = baud as libc::speed_t;
     // SAFETY: tcgetattr/tcsetattr on a file descriptor we own, with a zeroed struct they fill in.
     unsafe {
         let fd = f.as_raw_fd();
