@@ -1,6 +1,6 @@
 [package]
 name = "picket"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "An old-school radar scope for your terminal that tracks military aircraft and ships around you"
@@ -31,6 +31,14 @@ tempfile = "3"
 toml = "0.8"
 ureq = "2"
 webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+# Serial ports for Remote ID and AIS receivers.
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Remote ID over this computer's Bluetooth, through BlueZ.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [profile.release]
 opt-level = 3

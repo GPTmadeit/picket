@@ -1,7 +1,7 @@
 //! `picket demo`: invented traffic flying invented patterns around your position, for trying the
 //! scope when the sky is quiet. Nothing here is a real aircraft.
 
-use crate::feed::{Altitude, Contact, Domain, ShipInfo, Snapshot, Source};
+use crate::feed::{Altitude, Contact, Domain, DroneInfo, FeedId, Gnss, ShipInfo, Snapshot, Source};
 use crate::geo::{self, LatLon, Projection};
 use crate::milinfo::Role;
 
@@ -113,6 +113,11 @@ pub fn snapshot(home: LatLon, t: f64) -> Snapshot {
         // One of them declares an emergency for a while every five minutes.
         let emergency = s.call == "TALON21" && (120.0..165.0).contains(&t.rem_euclid(300.0));
         c.squawk = Some(if emergency { "7700".into() } else { format!("{:04}", 4000 + i * 11) });
+        // One flies through some GPS jamming.
+        if s.call == "HERKY73" {
+            c.gnss = Some(Gnss { nic: Some(2), nac_p: Some(4), lost_ago: Some(40.0) });
+        }
+        c.feeds = FeedId::AdsbFi.bit() | if i % 2 == 0 { FeedId::AdsbLol.bit() } else { FeedId::SdrAdsb.bit() };
         contacts.push(c);
     }
     for (i, s) in FLOTILLA.iter().enumerate() {
@@ -146,7 +151,51 @@ pub fn snapshot(home: LatLon, t: f64) -> Snapshot {
         });
         contacts.push(c);
     }
-    Snapshot { contacts, statuses: vec![], at: t, covers: &[Domain::Air, Domain::Sea] }
+    contacts.push(drone(&proj, t));
+    Snapshot { contacts, statuses: vec![], at: t, covers: &[Domain::Air, Domain::Sea, Domain::Drone] }
+}
+
+/// An invented quadcopter circling a field a mile and a half out, its operator standing nearby.
+fn drone(proj: &Projection, t: f64) -> Contact {
+    let path = Path::Orbit { brg: 300.0, dist: 1.5, a: 0.12, b: 0.08, rot: 30.0, phase: 0.0, ccw: false };
+    let (e, n) = place(path, 25.0, t);
+    let (e2, n2) = place(path, 25.0, t + 2.0);
+    let pos = proj.inverse(e, n);
+    let (_, track) = geo::range_bearing(pos, proj.inverse(e2, n2));
+    let op = proj.inverse(1.5 * 300f64.to_radians().sin() + 0.25, 1.5 * 300f64.to_radians().cos() - 0.1);
+    let height = 95.0 + 30.0 * (t / 40.0).sin();
+    let mut c = Contact::blank("uas-demo-quad");
+    c.domain = Domain::Drone;
+    c.callsign = Some("1581F5DEMO00042".into());
+    c.reg = Some("DEMO-OP-0042".into());
+    c.desc = Some(crate::odid::ua_type_text(2).into());
+    c.category = Some("B6".into());
+    c.alt = Some(Altitude::Feet(((1900.0 + height) * 3.28084) as i32));
+    c.gs = Some(25.0);
+    c.track = Some(track);
+    c.vrate = Some((30.0 / 40.0 * (t / 40.0).cos() * 196.85) as i32);
+    c.pos = Some(pos);
+    c.pos_time = t - 0.5;
+    c.seen_time = t - 0.5;
+    c.source = Source::RemoteId;
+    c.feeds = FeedId::RemoteId.bit();
+    c.drone = Some(DroneInfo {
+        id: "1581F5DEMO00042".into(),
+        id_type: 1,
+        ua_type: 2,
+        status: 2,
+        height_m: Some(height),
+        height_agl: true,
+        op_pos: Some(op),
+        op_kind: 1,
+        operator_id: Some("DEMO-OP-0042".into()),
+        self_id: Some("DEMO FLIGHT".into()),
+        eu_class: None,
+        mac: Some("02:00:00:de:00:42".into()),
+        rssi: Some(-72),
+        via: "BLE".into(),
+    });
+    c
 }
 
 #[cfg(test)]
@@ -166,6 +215,7 @@ mod tests {
             assert!(kt < want * 1.6 + 0.5, "{} went {kt:.0} kt, expected about {want}", x.hex);
         }
         assert!(a.contacts.iter().all(|c| c.pos.unwrap().is_valid()));
+        assert_eq!(a.contacts.iter().filter(|c| c.is_drone()).count(), 1);
         let ships: Vec<_> = a.contacts.iter().filter(|c| c.is_sea()).collect();
         assert_eq!(ships.len(), FLOTILLA.len());
         assert!(ships.iter().all(|c| c.ship.is_some() && c.alt.is_none()));

@@ -5,7 +5,7 @@
 
 use crate::app::{App, EvKind, Msg};
 use crate::config::Config;
-use crate::{feed, mapdata, now, scope, ships, sightings};
+use crate::{feed, mapdata, now, scope, sightings};
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,9 @@ fn notify(kind: EvKind, body: &str) {
         EvKind::Close => "picket: traffic near you",
         EvKind::Notable => "picket: notable aircraft",
         EvKind::Activity => "picket: activity",
+        EvKind::Watch => "picket: WATCHLIST",
+        EvKind::Flag => "picket: anomaly",
+        EvKind::Warn => "picket: warning",
         _ => "picket: new contact",
     };
     #[cfg(target_os = "linux")]
@@ -61,15 +64,9 @@ pub fn run(cfg: Config, all: bool) -> Result<()> {
         ctrlc::set_handler(move || quit.store(true, Ordering::Relaxed)).context("setting up the stop signal")?;
     }
     feed::spawn(crate::feeds_of(&cfg), Duration::from_secs_f64(cfg.poll_seconds), stop.clone(), tx.clone(), Msg::Snapshot);
-    let sea = crate::ship_feeds_of(&cfg);
-    let mut link = None;
-    if !sea.is_empty() {
-        let shared: ships::Shared = Default::default();
-        if let Ok(mut w) = shared.lock() {
-            *w = ships::Wanted { key: cfg.ais_key(), view: None, world: cfg.ais_area == "world" };
-        }
-        ships::spawn(shared.clone(), sea, stop.clone(), tx.clone(), Msg::Snapshot);
-        link = Some(shared);
+    let (link, source_errors) = crate::start_sources(&cfg, &stop, &tx, Msg::Snapshot);
+    for e in &source_errors {
+        eprintln!("{e}");
     }
     let alert_r = cfg.alert_radius_nm;
     let log_r = cfg.log_radius_nm;
@@ -108,8 +105,8 @@ pub fn run(cfg: Config, all: bool) -> Result<()> {
             println!("{} feeds up: {} in range, {} military aircraft worldwide", stamp(t), app.visible.len(), app.global_count);
         }
         for (kind, text) in std::mem::take(&mut app.outbox) {
-            let alert = matches!(kind, EvKind::Close | EvKind::Emergency | EvKind::Notable);
-            let wanted = alert || kind == EvKind::Activity || (all && kind == EvKind::New);
+            let alert = matches!(kind, EvKind::Close | EvKind::Emergency | EvKind::Notable | EvKind::Watch | EvKind::Warn);
+            let wanted = alert || matches!(kind, EvKind::Activity | EvKind::Flag) || (all && kind == EvKind::New);
             if !wanted {
                 continue;
             }

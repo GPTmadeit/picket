@@ -10,6 +10,9 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 
 - **Live military aircraft** from two free community ADS-B networks, [adsb.fi](https://adsb.fi) and [adsb.lol](https://adsb.lol), fused into one picture. When both see the same aircraft, the fresher position wins. Every air force their databases know is included, not just the US.
 - **Military ships** from AIS: navy, coast guard and auxiliary vessels of any nation, picked out by AIS type 35 ("military operations"), a hull prefix in the name (USS, USNS, USCGC or CG, HMCS, CCGS, HMS, RFA, FGS, HNLMS, JS, INS, TCG and about fifty more), or a name that says so ("GERMAN WARSHIP F261", "SWE COAST GUARD 031"). Worldwide through [aisstream.io](https://aisstream.io) with a free key, and in the northern Baltic through Finland's [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/) with no key at all.
+- **Your own receivers.** Plug in an RTL-SDR running readsb, dump1090 or tar1090 and picket adds what it hears to the network feeds: military aircraft picked out by the database flag, the address blocks air forces use and military callsigns, plus anything flying as a drone. An AIS receiver (AIS-catcher, rtl_ais, a dAISy) adds ships the same way. See [Your own receivers](#your-own-receivers-sdr).
+- **Civilian drones, from Remote ID.** Every drone sold in the US since 2022 and in the EU since 2024 broadcasts its serial number, position, height and speed, and where its operator is standing. picket hears it through your computer's Bluetooth, an ESP32 receiver, or DragonSync/WarDragon over Cursor on Target, draws the drone and a dotted line to its operator, and alerts when one comes near. See [Civilian drones](#civilian-drones-remote-id).
+- **OSINT tools.** A **watchlist** (`w`, or `picket watchlist add`) that fires wherever in the world a watched tail number, callsign, MMSI, ship name or drone serial turns up. **Lookup links** (`O`) to adsb.fi, ADS-B Exchange, Planespotters, hexdb, MarineTraffic, VesselFinder and a map. **Anomaly flags** for positions that jump further than the contact could travel, aircraft reporting low GNSS integrity (often jamming or spoofing nearby; your own receiver also warns when many aircraft around you lose it at once), IMO numbers that fail their check digit, MMSIs no real ship carries, ships renamed underway, and drones above 120 m. **Exports** (`x`, or `picket export`) to KML for Google Earth, GeoJSON for QGIS, and CSV. **Cursor on Target out** to ATAK, WinTAK or iTAK on your network. Every track card says which feeds and receivers heard it, and what an unusual squawk means.
 - **Never a blank screen without a reason.** When nothing is in range, arrows on the rim point at the nearest military contacts outside it, with their distance, and the panel shows how many military aircraft are up in each part of the world.
 - **Most notable, ranked.** Press `e` for the most notable military aircraft and ships up right now anywhere in the world, and the most notable ones that came near you in the last day. Emergencies rank first, then rare and strategic aircraft (E-4B Nightwatch, Air Force One and Special Air Mission flights, E-6B TACAMO, B-2, B-52, RC-135, U-2, RQ-4, AWACS, Tu-95 and Tu-160), then role, with a bonus for coming close. Rare aircraft get their own `RARE` alert when they come into view.
 - **A sightings log.** Everything that comes within 150 NM of you is logged on your PC, with when, how close and how high. `picket log` shows what passed by while you weren't looking.
@@ -30,6 +33,10 @@ Give it an address or coordinates and it draws a plan-position indicator in brai
 | | |
 |---|---|
 | ![night-ops theme with an emergency squawk](docs/alert.png) | ![amber theme, open scope](docs/amber.png) |
+
+| | |
+|---|---|
+| ![a civil drone and its operator, from Remote ID (demo traffic)](docs/drones.png) | ![looking a contact up, with a GNSS flag on the card (demo traffic)](docs/osint.png) |
 
 ![refuelling, a formation and orbits, read from the tracks (demo traffic)](docs/activity.png)
 
@@ -94,6 +101,57 @@ The key is kept only in your settings file, which picket makes readable by you a
 
 aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect harbours and busy coasts to be well covered and open sea hardly at all. Many navy ships also sail with AIS off. Coast Guard cutters, auxiliaries and ships in port are what you'll see most.
 
+### Your own receivers (SDR)
+
+Add them to `config.toml` under `[sdr]`, then run `picket sources` to check that each one is heard:
+
+```toml
+[sdr]
+# ADS-B: readsb, dump1090-fa or tar1090's aircraft.json, or any program with SBS-1 (BaseStation) output.
+adsb = ["http://127.0.0.1:8080/data/aircraft.json"]   # or "sbs://127.0.0.1:30003"
+# AIS as NMEA !AIVDM sentences: AIS-catcher (-u 127.0.0.1 10110), rtl_ais, OpenCPN, a dAISy on USB.
+ais = ["udp://0.0.0.0:10110"]                          # or "tcp://host:port", "serial:///dev/ttyUSB0@38400"
+# Drone Remote ID (see below).
+remote_id = ["ble"]
+```
+
+- **ADS-B:** the JSON is polled every second. With tar1090 it's usually `http://host/tar1090/data/aircraft.json`, with dump1090-fa's SkyAware `http://host/skyaware/data/aircraft.json` (or port 8080); any URL your browser can open works. A receiver hears every aircraft in range, so picket keeps the military ones (readsb's military database flag when it has one, the ICAO address blocks set aside for air forces, and callsigns like `RCH`, `ASCOT`, `NATO` followed by a number) and anything broadcasting emitter category B6 (unmanned). The rest is only counted. Where the same aircraft is also on adsb.fi or adsb.lol, the two are merged and the card says `VIA ADSB.FI+SDR`.
+- **GNSS interference:** your receiver sees every aircraft around you, which makes it a GPS-jamming detector. When a quarter or more of the airborne aircraft it hears report low position integrity, or readsb notices them losing GPS, picket logs and announces `GNSS INTERFERENCE?`. The help screen shows the running count.
+- **AIS:** types 1–3, 5, 18, 19, 24 and 27 are decoded, with multi-sentence messages reassembled and checksums checked. Ships heard by your receiver join those from aisstream and Digitraffic; you can run with only your own receiver by setting `ship_feeds = []`.
+
+### Civilian drones (Remote ID)
+
+Remote ID (ASTM F3411, the FAA rule and the EU's direct remote identification) is broadcast over Bluetooth and Wi-Fi. Range is a few hundred metres to a couple of kilometres, so these are drones near one of your receivers. picket decodes every message type: Basic ID (serial number or registration), Location (position, height above ground or take-off, speed, climb), System (where the operator is, or the take-off point, and EU class), Operator ID and Self-ID, and message packs.
+
+| `remote_id` entry | What it is |
+|---|---|
+| `"ble"` | This computer's Bluetooth adapter, through BlueZ (Linux). Any adapter hears Bluetooth 4 Remote ID, which is what most drones send. Bluetooth 5 long range needs an adapter that does extended scanning. |
+| `"serial:///dev/ttyACM0"` | An ESP32 (or similar) Remote ID receiver on USB that prints one JSON object per line. Add `@115200` (or another baud rate) if it isn't 115200. |
+| `"udp://0.0.0.0:4242"`, `"tcp://host:port"` | Anything sending one record per line or datagram: JSON, or raw Open Drone ID bytes as hex (optionally after the sender's MAC address). |
+| `"cot://239.2.3.1:6969"` | Cursor on Target, as DragonSync / WarDragon and TAK servers send drones and their pilots. `cot+tcp://host:port` for a TCP stream. |
+
+picket's own JSON (other receivers' field names, flat or nested, are understood too):
+
+```json
+{"id": "1581F5FJD239C00XXXXX", "mac": "60:60:1f:00:11:22", "rssi": -71, "lat": 38.83, "lon": -104.82,
+ "alt_m": 1960, "height_m": 85, "speed_ms": 12, "heading": 271, "vspeed_ms": -1,
+ "op_lat": 38.831, "op_lon": -104.821, "ua_type": "multirotor", "operator_id": "FIN87astrdge12k8"}
+```
+
+On the scope a drone is `◊`, tagged with the end of its serial number over its height above ground and speed. Its operator is `▵` (or `▫` for a take-off point), joined to it by a dotted line. The card gives the drone's serial and maker, operator ID, height, speed, status, signal strength, and how far the operator is from you and from the drone. A drone inside your alert radius gets a `NEAR` alert with its operator's position; flying above 120 m, broadcasting no operator position, or declaring an emergency gets flagged. `m` then `d` hides drones.
+
+Remote ID is public by design and its operator positions are approximate. Treat it as a lead, and mind your local law on what you do with it.
+
+### OSINT
+
+- **Watchlist.** `w` puts the selected contact on it (its ICAO address, MMSI or drone serial) or takes it off. `picket watchlist add RCH* ae04c5 "*KUZNETSOV*"` adds anything: addresses, callsigns, registrations, MMSIs, IMO numbers, ship names and drone serials, with `*` as a wildcard. A watched contact is checked against the whole world's feeds, not just your scope: the first time one turns up with a position you get a `WTCH` alert saying where, and `picket watch` sends a desktop notification. Watched contacts are highlighted like rare ones.
+- **Look up.** `O` lists where to look the selected contact up; a number opens one in your browser, `y` copies them all. `y` on its own copies the first link. Opening a link tells that site which contact you're looking at, never where you are.
+- **Flags** (`FLAG` in the log, shown on the card): `JUMP` a position further from the last than the contact could have travelled (spoofing, or more often a bad MLAT fix); `GNSS` low position integrity, or GPS lost; `IMO✗` an IMO number that fails its check digit; `MMSI?` an MMSI no real ship carries (a placeholder like 123456789, or the wrong first digit); `RENAMED` a ship whose name changed while tracked; `SOG?` a ship claiming a speed only fast craft make; `>120M` a drone above the usual height limit; `NO-OP` a drone broadcasting no operator position. Flags are prompts to look closer, not findings.
+- **Squawks** beyond the emergency codes are explained on the card: 7400 UAV lost link, 7777 air defence intercept (US), 0000, 1277 search and rescue, 4000 military operations, and others.
+- **Provenance.** Every card ends with the feeds and receivers that heard the contact (`VIA ADSB.FI+ADSB.LOL+SDR`).
+- **Export.** `x` writes everything on the scope, with each contact's recent track and any drone operator, to KML, GeoJSON and CSV in `~/.local/state/picket/exports/`. `picket export --hours 24` does the same for the tracks recorded near you (`--format kml`, `--out DIR`). KML tracks carry timestamps, so Google Earth's time slider replays them.
+- **TAK.** Set `cot_out = "udp://239.2.3.1:6969"` and every contact on the scope goes out as a Cursor on Target event every five seconds, drone operators too, to ATAK, WinTAK or iTAK on your network. Affiliation is always "unknown": knowing whose aircraft it is isn't knowing it's friendly. It also works from `picket watch`, which makes a headless TAK feeder.
+
 ### Keys
 
 | Key | Does |
@@ -105,16 +163,19 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 | `enter` / `f` | centre on the selected track / follow it |
 | `esc` | clear the filter, then the selection |
 | `g` | go to a new address, place or coordinates |
-| `/` | filter tracks by callsign or ship name, type, role, country, registration, operator, or `AIR` / `SEA` (`K35R`, `HEL`, `NAV`, `GB`…) |
+| `/` | filter tracks by callsign or ship name, type, role, country, registration, operator, MMSI, drone serial, or `AIR` / `SEA` / `UAS` (`K35R`, `HEL`, `NAV`, `GB`…) |
 | `a` | enter your aisstream.io key (ships worldwide) |
 | `l` | data tags: full, brief, off |
-| `m` | map layers: coastlines, borders, states, cities, airfields, US installations, rings, trails, vectors, and aircraft or ships on or off; plus the look (filled land, CRT face, height colours, effects, day/night) |
+| `m` | map layers: coastlines, borders, states, cities, airfields, US installations, rings, trails, vectors, and aircraft, ships or drones on or off; plus the look (filled land, CRT face, height colours, effects, day/night) |
 | `s`, `<` `>` | sweep on or off; slower or faster |
 | `o` | open scope: draw the map and traffic past the circle, to the edges of the window |
 | `t` | next colour theme |
 | `i` | intel: 30 days of sightings, busiest hours, top types, flags and callsigns |
 | `r` | replay the last day near you (`space` pause, `←` `→` ±10 min, `<` `>` speed, `r` live) |
 | `e` | most notable: the top contacts up now worldwide, and today's top sightings near you |
+| `w` | put the selected contact on the watchlist, or take it off |
+| `O` / `y` | look the selected contact up (OSINT links; a number opens one) / copy its first link |
+| `x` | export what's on the scope to KML, GeoJSON and CSV |
 | `b` / `p` / `P` | alert bell / side panel / mask your position (for screenshots) |
 | `?` | help, symbol legend and feed health |
 | `q` | quit (zoom, theme and layers are saved) |
@@ -124,6 +185,8 @@ aisstream.io's coverage comes from volunteer receivers, so it's patchy. Expect h
 A tag reads `CALLSIGN TYPE` over `ALT ↑↓ SPEED`. Altitude is in hundreds of feet, so `320` is 32,000 ft or FL320. The arrow means climbing or descending, and speed is ground speed in knots. Aircraft symbols: `◆` fighter/attack, `▼` bomber, `◈` tanker, `■` transport, `◉` ISR/AEW/patrol, `╋` helicopter or tiltrotor, `◇` trainer, `▽` drone, `●` utility/VIP, `○` unknown military.
 
 A ship's tag reads `NAME ROLE` over its speed (or `MOR` moored, `ANC` at anchor). Ship symbols: `◪` navy, `◩` coast guard, `◨` naval auxiliary (USNS, RFA…), `◫` other military vessel (AIS type 35). Ships take on the theme's second colour so they stand apart from aircraft.
+
+A civil drone is `◊`, tagged with the end of its serial over its height above ground (metres) and speed; `▵` is its operator and `▫` its take-off point.
 
 `⌂` is you, `⊕` is a military airfield, `▪` a US military installation, `×` marks a contact just lost, and an arrow on the rim (`↗ RCH871 410NM`) points at one of the three nearest contacts outside the scope.
 
@@ -150,6 +213,13 @@ land_fill = true        # land filled with a faint tint (truecolor terminals)
 crt = true              # scope face lit from the centre, faint scanlines
 alt_colors = true       # trails coloured by altitude, low warm to high cool
 notify = true           # picket watch: desktop notifications (notify-send on Linux, Notification Center on macOS)
+watchlist = ["RCH*", "ae04c5"]           # contacts to be told about anywhere in the world
+cot_out = "udp://239.2.3.1:6969"         # Cursor on Target to TAK on your network (off unless set)
+
+[sdr]                   # your own receivers; see "Your own receivers"
+adsb = []
+ais = []
+remote_id = []
 ```
 
 ## Where the data comes from, and what stays private
@@ -159,9 +229,11 @@ notify = true           # picket watch: desktop notifications (notify-send on Li
 - **Ships, northern Baltic:** [Digitraffic](https://www.digitraffic.fi/en/marine-traffic/)'s open AIS feed from Fintraffic, fetched as one list for its whole area, and only while you're looking at the Baltic.
 - **Your location:** coordinates you type never leave your PC. An address or place name is looked up once on OpenStreetMap's [Nominatim](https://nominatim.org), with [Photon](https://photon.komoot.io) as a fallback. Only the result is kept, in your config file, and the header shows just the town.
 - **Sightings log and replay trails:** kept only on your PC, in `~/.local/state/picket/` (readable by you alone). The log stores each contact's closest range and bearing from you, and drops entries after 30 days. For the replay, the paths flown within 150 NM of you are kept for 7 days. Those are the aircraft's and ships' positions, never yours, but they do show your area, so don't share the files if that matters to you.
+- **Your own receivers** are read on your machine and nothing they hear is sent anywhere, except to TAK on your own network when you set `cot_out` (multicast goes out with a TTL of 1, so it stays on your LAN).
+- **Exports** (`x`, `picket export`) are written only to your PC, readable by you alone. They hold positions near you, so think before sharing them.
 - **Maps:** [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program. Military airfields come from [OurAirports](https://ourairports.com) (public domain), picked out by name. US installations come from the Department of Defense's MIRTA dataset as published by the Bureau of Transportation Statistics ([NTAD Military Bases](https://geodata.bts.gov/datasets/usdot::military-bases), public domain).
 
-**What it can't see:** picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.
+**What it can't see:** a drone without Remote ID (older or home-built ones, and anything flown by someone who doesn't want to be seen) is invisible to picket, and picket doesn't decode DJI's proprietary DroneID. picket shows only aircraft that transmit ADS-B or Mode S and that the community databases flag as military. Plenty of military aircraft fly with transponders off, or aren't flagged, so an empty scope doesn't mean an empty sky. Over the US, military aircraft broadcasting at all are often few: at night or on a holiday there can be none, while Europe has a hundred. Warships often switch AIS off, and AIS coverage at sea depends on receivers within reach, so ships come and go. Coverage depends on volunteers' receivers near you, and positions can lag by a few seconds. It's a hobby tool, not for navigation or anything that matters.
 
 ## Build from source
 
@@ -174,6 +246,6 @@ cargo build --release
 
 ## Credits
 
-Built with [ratatui](https://ratatui.rs), crossterm, ureq and rustls. Thanks to the adsb.fi and adsb.lol communities, aisstream.io, Natural Earth, OurAirports and OpenStreetMap. Baltic ship data: © Fintraffic / [digitraffic.fi](https://www.digitraffic.fi/en/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Built with [ratatui](https://ratatui.rs), crossterm, ureq, rustls and zbus. Remote ID decoding follows ASTM F3411 as documented by the [OpenDroneID](https://github.com/opendroneid) project; AIS decoding follows Eric Raymond's [AIVDM/AIVDO protocol notes](https://gpsd.gitlab.io/gpsd/AIVDM.html) for gpsd, whose sample sentences picket's tests use. Thanks to the adsb.fi and adsb.lol communities, aisstream.io, Natural Earth, OurAirports and OpenStreetMap. Baltic ship data: © Fintraffic / [digitraffic.fi](https://www.digitraffic.fi/en/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 MIT licensed.

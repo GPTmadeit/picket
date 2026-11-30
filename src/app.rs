@@ -66,6 +66,10 @@ pub enum EvKind {
     Activity,
     Info,
     Warn,
+    /// A contact on the watchlist turned up.
+    Watch,
+    /// Something about a contact doesn't add up (`osint::Flag`).
+    Flag,
 }
 
 impl EvKind {
@@ -79,6 +83,8 @@ impl EvKind {
             EvKind::Activity => "ACT ",
             EvKind::Info => "INFO",
             EvKind::Warn => "WARN",
+            EvKind::Watch => "WTCH",
+            EvKind::Flag => "FLAG",
         }
     }
 }
@@ -144,6 +150,8 @@ pub enum Overlay {
     Notable { since: f64 },
     /// What the sightings log says about the last 30 days.
     Stats,
+    /// Where to look the selected contact up.
+    Lookup { hex: String },
 }
 
 /// Where a contact was when it dropped off the feeds; drawn as a fading mark for a while.
@@ -265,6 +273,11 @@ pub struct App {
     pub replay: Option<crate::replay::Replay>,
     /// Military airfields, for reading approaches and departures.
     fields: Vec<crate::behavior::Field>,
+    /// Cursor on Target out to TAK, when `cot_out` is set.
+    pub cot: Option<crate::cot::Out>,
+    cot_at: f64,
+    /// The watchlist was changed in this run (so it's worth saving).
+    pub watch_changed: bool,
 }
 
 pub const CONUS: LatLon = LatLon::new(39.5, -98.35);
@@ -343,6 +356,9 @@ impl App {
             activity_said: Default::default(),
             replay: None,
             fields: vec![],
+            cot: None,
+            cot_at: 0.0,
+            watch_changed: false,
             cfg,
         };
         app.fields = app
@@ -361,6 +377,14 @@ impl App {
         }
         if demo {
             app.push_log(now, EvKind::Info, "DEMO: SIMULATED TRAFFIC, NOT REAL AIRCRAFT".into());
+        } else if let Some(url) = app.cfg.cot_out.clone() {
+            match crate::cot::Out::open(&url) {
+                Ok(o) => {
+                    app.cot = Some(o);
+                    app.push_log(now, EvKind::Info, format!("COT OUT TO {}", url.trim_start_matches("udp://").to_uppercase()));
+                }
+                Err(e) => app.push_log(now, EvKind::Warn, format!("COT OUT: {e:#}").to_uppercase()),
+            }
         }
         app
     }
@@ -494,6 +518,9 @@ impl App {
         let covers = s.covers.iter().fold(0u8, |m, d| m | d.bit());
         for st in &s.statuses {
             let name = st.id.name().to_uppercase();
+            if let Some(a) = &st.alarm {
+                self.alert(EvKind::Warn, a.clone());
+            }
             if st.id == FeedId::AisStream && st.error.as_deref() == Some(crate::ships::CONNECTING) {
                 self.store_status(st);
                 continue;
@@ -513,13 +540,15 @@ impl App {
                         self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: feed_down_text(&name, st.error.as_deref()) });
                     } else if !have.ok && st.ok && !matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING)) {
                         self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} BACK") });
-                    } else if st.ok && !st.idle && (have.idle || matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING))) && st.id.is_sea() {
+                    } else if st.ok && !st.idle && (have.idle || matches!(have.error.as_deref(), Some(crate::ships::NO_KEY | crate::ships::CONNECTING))) && (st.id.is_sea() || st.id.is_local()) {
                         self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} UP") });
                     }
                 }
                 None => {
-                    if !st.ok {
+                    if !st.ok && st.error.as_deref() != Some(crate::ships::CONNECTING) {
                         self.log.push_back(LogLine { t: now, kind: EvKind::Warn, text: feed_down_text(&name, st.error.as_deref()) });
+                    } else if st.ok && st.id.is_local() {
+                        self.log.push_back(LogLine { t: now, kind: EvKind::Info, text: format!("FEED {name} UP") });
                     }
                 }
             }
@@ -555,7 +584,7 @@ impl App {
                 && let Some(t) = self.tracks.map.get_mut(&hex)
                 && let Some(p) = t.estimate(now)
             {
-                let dom = if t.is_sea() { Domain::Sea } else { Domain::Air };
+                let dom = t.c.domain;
                 let (r, b) = geo::range_bearing(self.home, p);
                 let (from_center, _) = geo::range_bearing(self.center, p);
                 // Traffic already about when the scope (or the AIS feed) comes up isn't news.
@@ -599,7 +628,7 @@ impl App {
             None => {
                 self.statuses.push(st.clone());
                 // Aircraft feeds first, then ships, whichever answered first.
-                let rank = |id: FeedId| FeedId::ALL.iter().chain(FeedId::SEA.iter()).position(|f| *f == id).unwrap_or(9);
+                let rank = |id: FeedId| FeedId::ALL.iter().chain(FeedId::LOCAL.iter()).chain(FeedId::SEA.iter()).position(|f| *f == id).unwrap_or(9);
                 self.statuses.sort_by_key(|s| rank(s.id));
             }
         }
@@ -686,6 +715,7 @@ impl App {
         if self.replay.is_none() {
             self.check_alerts();
         }
+        self.send_cot(now);
         if self.ships.is_some() {
             let (c, r) = (self.center, self.reach);
             let moved = self.pushed_view.is_none_or(|(pc, pr)| geo::range_bearing(pc, c).0 > pr * 0.05 || (pr - r).abs() > pr * 0.05);
@@ -701,6 +731,7 @@ impl App {
         let refs: Vec<(&str, LatLon)> = positions.iter().map(|(h, p)| (h.as_str(), *p)).collect();
         self.doing = crate::behavior::assess(&self.tracks.map, &refs, &self.fields, now);
         self.announce_activity();
+        self.check_watchlist(now);
         let mut top = Vec::with_capacity(self.tracks.map.len());
         let radius = self.cfg.log_radius_nm.max(self.cfg.alert_radius_nm);
         for (hex, p) in &positions {
@@ -717,6 +748,99 @@ impl App {
         self.top = top;
         if self.replay.is_none() {
             self.recorder.tick(now);
+        }
+    }
+
+    /// Matches every track, worldwide, against the watchlist, and announces new hits.
+    fn check_watchlist(&mut self, now: f64) {
+        if self.replay.is_some() {
+            return;
+        }
+        let mut fire = vec![];
+        for t in self.tracks.map.values_mut() {
+            t.watched = crate::osint::watch_hit(&self.cfg.watchlist, &t.c).cloned();
+            match (&t.watched, t.watch_alerted) {
+                // Said once it has a position, so the alert says where.
+                (Some(w), false) if let Some(p) = t.estimate(now) => {
+                    t.watch_alerted = true;
+                    let (r, b) = geo::range_bearing(self.home, p);
+                    let at = if r < 1.0 { format!("{:03.0}°/{}", b, fmt_short_range(r)) } else { format!("{:03.0}°/{:.0}NM", b, r) };
+                    fire.push(format!("WATCHLIST {}: {} {} {at} FROM AO, {}", w.to_uppercase(), t.c.ident(), t.type_label(), REGIONS[region_of(p)]));
+                }
+                (None, true) => t.watch_alerted = false,
+                _ => {}
+            }
+        }
+        for f in fire {
+            self.alert(EvKind::Watch, f);
+        }
+    }
+
+    /// Adds the selected contact to the watchlist, or takes it off.
+    fn toggle_watch(&mut self) {
+        let Some(t) = self.selected.as_ref().and_then(|h| self.tracks.get(h)) else {
+            self.toast("SELECT A TRACK FIRST (TAB)".into());
+            return;
+        };
+        if let Some(w) = crate::osint::watch_hit(&self.cfg.watchlist, &t.c).cloned() {
+            self.cfg.watchlist.retain(|x| *x != w);
+            self.toast(format!("OFF THE WATCHLIST: {}", w.to_uppercase()));
+        } else {
+            let (k, ident, hex) = (crate::osint::watch_key(&t.c), t.c.ident(), t.c.hex.clone());
+            self.toast(format!("WATCHING {ident} ({})", k.to_uppercase()));
+            self.cfg.watchlist.push(k);
+            // Don't announce what you've just picked.
+            if let Some(t) = self.tracks.map.get_mut(&hex) {
+                t.watch_alerted = true;
+            }
+        }
+        self.watch_changed = true;
+        self.dirty_config = true;
+    }
+
+    /// Writes what's on the scope now to KML, GeoJSON and CSV.
+    fn export_now(&mut self) {
+        let now = self.now;
+        let items: Vec<crate::export::Item> = self.visible.iter().filter_map(|v| self.tracks.get(&v.hex).map(|t| crate::export::from_track(t, v.pos, now))).collect();
+        if items.is_empty() {
+            self.toast("NOTHING ON THE SCOPE TO EXPORT".into());
+            return;
+        }
+        let Some(dir) = crate::export::default_dir() else {
+            self.toast("NO STATE DIRECTORY TO EXPORT INTO".into());
+            return;
+        };
+        match crate::export::write(&items, &dir, "all", "picket", now) {
+            Ok(files) => {
+                let shown = files.first().map(|f| f.with_extension("{kml,geojson,csv}").display().to_string()).unwrap_or_default();
+                self.push_log(now, EvKind::Info, format!("EXPORTED {} CONTACTS TO {shown}", items.len()));
+                self.toast(format!("EXPORTED {} CONTACTS (SEE LOG)", items.len()));
+            }
+            Err(e) => self.toast(format!("EXPORT FAILED: {e:#}").to_uppercase()),
+        }
+    }
+
+    /// Sends what's on the scope (and every drone heard) to TAK every few seconds.
+    fn send_cot(&mut self, now: f64) {
+        if self.cot.is_none() || self.replay.is_some() || now - self.cot_at < 5.0 {
+            return;
+        }
+        self.cot_at = now;
+        let mut out = vec![];
+        for v in &self.visible {
+            let Some(t) = self.tracks.get(&v.hex) else { continue };
+            if t.is_stale(now) {
+                continue;
+            }
+            out.push(crate::cot::event(t, v.pos, now, 30.0));
+            if let Some(op) = crate::cot::operator_event(t, now, 30.0) {
+                out.push(op);
+            }
+        }
+        if let Some(c) = &mut self.cot {
+            for e in out {
+                c.send(&e);
+            }
         }
     }
 
@@ -862,7 +986,14 @@ impl App {
 
     fn passes_filter(&self, t: &crate::tracks::Track) -> bool {
         let layers = &self.cfg.layers;
-        if (t.is_sea() && !layers.ships) || (!t.is_sea() && !layers.aircraft) {
+        let shown = if t.is_sea() {
+            layers.ships
+        } else if t.is_drone() {
+            layers.drones
+        } else {
+            layers.aircraft
+        };
+        if !shown {
             return false;
         }
         let Some(f) = &self.filter else { return true };
@@ -880,7 +1011,7 @@ impl App {
             Some(t.c.domain.code()),
             dest,
         ];
-        fields.iter().flatten().any(|s| s.to_ascii_uppercase().contains(&f))
+        fields.iter().flatten().any(|s| s.to_ascii_uppercase().contains(&f)) || crate::osint::names(&t.c).iter().any(|n| n.to_ascii_uppercase().contains(&f))
     }
 
     fn refresh_visible(&mut self, now: f64) {
@@ -949,6 +1080,14 @@ impl App {
                 t.notable_alerted = true;
                 fire.push((EvKind::Notable, format!("{n} {} {:03.0}°/{:.0}NM {}", t.c.ident(), v.bearing, v.range, t.alt_words())));
             }
+            let new_flags = t.flags & !t.flags_said;
+            if new_flags != 0 && !t.is_stale(self.now) {
+                t.flags_said |= new_flags;
+                for f in crate::osint::Flag::of(new_flags) {
+                    let extra = if f == crate::osint::Flag::Jump { format!(" {:.0}NM", t.jump_nm) } else if f == crate::osint::Flag::Renamed { format!(" (WAS {})", t.renamed_from.clone().unwrap_or_default()) } else { String::new() };
+                    fire.push((EvKind::Flag, format!("{} {}{extra} {:03.0}°/{}", t.c.ident(), f.words(), v.bearing, fmt_short_range(v.range))));
+                }
+            }
             if radius > 0.0 && self.home_set {
                 if v.range <= radius && !t.close_alerted && !t.is_stale(self.now) {
                     t.close_alerted = true;
@@ -957,7 +1096,18 @@ impl App {
                         Some(_) => "NEAR",
                         None => "NEAR",
                     };
-                    fire.push((EvKind::Close, format!("{} {} {heading} {:03.0}°/{:.1}NM {}", t.c.ident(), t.type_label(), v.bearing, v.range, t.alt_words())));
+                    let text = match &t.c.drone {
+                        Some(d) => {
+                            let op = d.op_pos.map(|p| {
+                                let (r, b) = geo::range_bearing(self.home, p);
+                                format!(" · {} {:03.0}°/{}", if d.op_kind == 0 { "TAKE-OFF" } else { "OPERATOR" }, b, fmt_short_range(r))
+                            });
+                            let h = d.height_m.map(|h| format!(" {h:.0}M {}", if d.height_agl { "AGL" } else { "ABOVE TAKE-OFF" })).unwrap_or_default();
+                            format!("DRONE {} {:03.0}°/{}{h}{}", t.c.ident(), v.bearing, fmt_short_range(v.range), op.unwrap_or_default())
+                        }
+                        None => format!("{} {} {heading} {:03.0}°/{:.1}NM {}", t.c.ident(), t.type_label(), v.bearing, v.range, t.alt_words()),
+                    };
+                    fire.push((EvKind::Close, text));
                 } else if v.range > radius * 1.25 {
                     t.close_alerted = false;
                 }
@@ -1033,6 +1183,29 @@ impl App {
                 self.overlay = Overlay::None;
                 return;
             }
+            Overlay::Lookup { hex } => {
+                let links = self.tracks.get(&hex).map(|t| crate::osint::links(&t.c, t.estimate(self.now))).unwrap_or_default();
+                match k.code {
+                    KeyCode::Char(c @ '1'..='9') => {
+                        if let Some((what, url)) = links.get(c as usize - '1' as usize) {
+                            match crate::osint::open(url) {
+                                Ok(()) => self.toast(format!("OPENING {}", what.to_uppercase())),
+                                Err(_) => {
+                                    let how = crate::osint::copy(url);
+                                    self.toast(format!("NO BROWSER: LINK COPIED TO {how}"));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('y') => {
+                        let all: Vec<String> = links.iter().map(|(w, u)| format!("{w}: {u}")).collect();
+                        let how = crate::osint::copy(&all.join("\n"));
+                        self.toast(format!("{} LINKS COPIED TO {how}", all.len()));
+                    }
+                    _ => self.overlay = Overlay::None,
+                }
+                return;
+            }
             Overlay::Input { kind, text, .. } => {
                 match k.code {
                     KeyCode::Esc => {
@@ -1074,6 +1247,7 @@ impl App {
                     KeyCode::Char('9') => l.aircraft = !l.aircraft,
                     KeyCode::Char('0') => l.ships = !l.ships,
                     KeyCode::Char('u') => l.installations = !l.installations,
+                    KeyCode::Char('d') => l.drones = !l.drones,
                     KeyCode::Char('l') => self.cfg.land_fill = !self.cfg.land_fill,
                     KeyCode::Char('c') => self.cfg.crt = !self.cfg.crt,
                     KeyCode::Char('h') => self.cfg.alt_colors = !self.cfg.alt_colors,
@@ -1207,6 +1381,22 @@ impl App {
                 self.history_at = f64::NEG_INFINITY;
                 self.overlay = Overlay::Stats;
             }
+            KeyCode::Char('w') => self.toggle_watch(),
+            KeyCode::Char('x') => self.export_now(),
+            KeyCode::Char('O') | KeyCode::Char('L') => match &self.selected {
+                Some(h) if self.tracks.get(h).is_some() => self.overlay = Overlay::Lookup { hex: h.clone() },
+                _ => self.toast("SELECT A TRACK FIRST (TAB)".into()),
+            },
+            KeyCode::Char('y') => {
+                let first = self.selected.as_ref().and_then(|h| self.tracks.get(h)).and_then(|t| crate::osint::links(&t.c, t.estimate(self.now)).into_iter().next());
+                match first {
+                    Some((what, url)) => {
+                        let how = crate::osint::copy(&url);
+                        self.toast(format!("{} LINK COPIED TO {how}", what.to_uppercase()));
+                    }
+                    None => self.toast("SELECT A TRACK FIRST (TAB)".into()),
+                }
+            }
             _ => {}
         }
     }
@@ -1323,6 +1513,11 @@ impl App {
         c.range_nm = self.range;
         c
     }
+}
+
+/// A short range: feet-free metres under a mile, else NM.
+pub fn fmt_short_range(nm: f64) -> String {
+    if nm < 1.0 { format!("{:.0}M", nm * 1852.0) } else { format!("{nm:.1}NM") }
 }
 
 /// "FL320", "4500FT", "GND".

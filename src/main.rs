@@ -3,15 +3,24 @@
 
 mod app;
 mod behavior;
+mod ble;
 mod config;
+mod cot;
 mod demo;
+mod drones;
+mod export;
 mod feed;
 mod geo;
 mod geocode;
+mod link;
+mod local;
 mod mapdata;
 mod mgrs;
 mod milinfo;
 mod naval;
+mod osint;
+mod nmea;
+mod odid;
 mod rank;
 mod replay;
 mod scope;
@@ -110,6 +119,29 @@ enum Cmd {
         /// The key; "none" removes the saved one
         key: Option<String>,
     },
+    /// Write the recorded tracks near you to KML (Google Earth), GeoJSON (QGIS) and CSV
+    Export {
+        /// How far back to look
+        #[arg(long, default_value_t = 24.0, value_name = "H")]
+        hours: f64,
+        /// kml, geojson, csv or all (comma-separate several)
+        #[arg(long, default_value = "all")]
+        format: String,
+        /// Folder to write into (default: picket's state folder, exports/)
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Contacts to be told about wherever in the world they turn up
+    Watchlist {
+        #[command(subcommand)]
+        what: Option<WatchCmd>,
+    },
+    /// Check your own receivers (ADS-B, AIS, Remote ID) and what they're hearing
+    Sources {
+        /// How long to listen
+        #[arg(long, default_value_t = 10, value_name = "S")]
+        seconds: u64,
+    },
     /// Update to the latest release on GitHub
     Update {
         /// Only say whether there is one
@@ -130,7 +162,7 @@ enum Cmd {
         /// Select the nth track in range
         #[arg(long)]
         select: Option<usize>,
-        /// Show an overlay: help, layers, goto, intro, notable, stats, replay
+        /// Show an overlay: help, layers, goto, intro, notable, stats, replay, lookup
         #[arg(long)]
         overlay: Option<String>,
         /// Physical width/height of one dot
@@ -144,6 +176,16 @@ enum Cmd {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum WatchCmd {
+    /// Add an address, callsign, registration, MMSI, ship name or drone serial (* is a wildcard)
+    Add { entries: Vec<String> },
+    /// Take entries off
+    Rm { entries: Vec<String> },
+    /// Show the list
+    Ls,
 }
 
 fn resolve_place(q: &str) -> Result<geocode::Place> {
@@ -211,6 +253,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Update { check }) => cmd_update(check),
+        Some(Cmd::Export { hours, format, out }) => cmd_export(hours, &format, out),
+        Some(Cmd::Watchlist { what }) => cmd_watchlist(cfg, what),
+        Some(Cmd::Sources { seconds }) => cmd_sources(&cfg, seconds),
         Some(Cmd::Render { size, seconds, live, select, overlay, aspect, open, bench, out }) => {
             cfg.open_scope = open;
             render(cfg, &size, seconds, live, select, overlay.as_deref(), aspect, bench, &out)
@@ -218,9 +263,127 @@ fn main() -> Result<()> {
     }
 }
 
+fn cmd_export(hours: f64, format: &str, out: Option<std::path::PathBuf>) -> Result<()> {
+    let t = now();
+    let trails = sightings::trails_since(t - hours.max(0.1) * 3600.0);
+    let items = export::from_trails(&trails);
+    if items.is_empty() {
+        bail!("nothing recorded in the last {hours} h: the scope and `picket watch` record tracks that come within log_radius_nm of you");
+    }
+    let dir = out.or_else(export::default_dir).context("no folder to write into; pass --out")?;
+    let files = export::write(&items, &dir, format, &format!("picket, last {hours} h"), t)?;
+    for f in files {
+        println!("{}", f.display());
+    }
+    eprintln!("{} tracks. These hold positions near you: think before sharing them.", items.len());
+    Ok(())
+}
+
+fn cmd_watchlist(mut cfg: Config, what: Option<WatchCmd>) -> Result<()> {
+    match what {
+        Some(WatchCmd::Add { entries }) => {
+            for e in entries {
+                let e = e.trim().to_string();
+                if !e.is_empty() && !cfg.watchlist.iter().any(|w| w.eq_ignore_ascii_case(&e)) {
+                    cfg.watchlist.push(e);
+                }
+            }
+            cfg.save()?;
+        }
+        Some(WatchCmd::Rm { entries }) => {
+            cfg.watchlist.retain(|w| !entries.iter().any(|e| e.trim().eq_ignore_ascii_case(w)));
+            cfg.save()?;
+        }
+        Some(WatchCmd::Ls) | None => {}
+    }
+    if cfg.watchlist.is_empty() {
+        println!("The watchlist is empty. Add to it with `picket watchlist add RCH* ae04c5 \"*KUZNETSOV*\"`, or press w on a selected track.");
+    } else {
+        for w in &cfg.watchlist {
+            println!("{w}");
+        }
+    }
+    Ok(())
+}
+
+/// Listens to your own receivers for a while and says what each is doing.
+fn cmd_sources(cfg: &Config, seconds: u64) -> Result<()> {
+    let sdr = &cfg.sdr;
+    if sdr.adsb.is_empty() && sdr.ais.is_empty() && sdr.remote_id.is_empty() {
+        println!("No receivers set up. Add them to {} like this:\n", config::path().map(|p| p.display().to_string()).unwrap_or_default());
+        println!("[sdr]\nadsb = [\"http://127.0.0.1:8080/data/aircraft.json\"]   # or \"sbs://127.0.0.1:30003\"\nais = [\"udp://0.0.0.0:10110\"]\nremote_id = [\"ble\"]   # or \"serial:///dev/ttyACM0\", \"udp://0.0.0.0:4242\", \"cot://239.2.3.1:6969\"");
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::channel::<feed::Snapshot>();
+    let stop = Arc::new(AtomicBool::new(false));
+    // Only your own receivers: no network feeds.
+    let mut local = cfg.clone();
+    local.ship_feeds.clear();
+    let (shared, errors) = start_sources(&local, &stop, &tx, |s| s);
+    if let Some(sh) = &shared
+        && let Ok(mut w) = sh.lock()
+    {
+        w.view = None;
+    }
+    for e in &errors {
+        eprintln!("config: {e}");
+    }
+    eprintln!("listening for {seconds} s…");
+    let until = Instant::now() + Duration::from_secs(seconds.max(2));
+    let mut last: std::collections::BTreeMap<&'static str, (feed::FeedStatus, Vec<feed::Contact>)> = Default::default();
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        if let Ok(s) = rx.recv_timeout(left) {
+            for st in s.statuses {
+                let mine: Vec<feed::Contact> = s.contacts.iter().filter(|c| c.feeds & st.id.bit() != 0).cloned().collect();
+                if let Some(a) = &st.alarm {
+                    println!("WARNING: {a}");
+                }
+                last.insert(st.id.name(), (st, mine));
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for (name, (st, contacts)) in &last {
+        let state = if st.ok { "OK".to_string() } else { format!("DOWN ({})", st.error.clone().unwrap_or_default()) };
+        println!("{name:<10} {state}  {} kept · {}", st.count, st.detail.clone().unwrap_or_default());
+        for c in contacts.iter().take(15) {
+            let pos = c.pos.map(|p| if cfg.mask_position { "(masked)".to_string() } else { geo::fmt_dm(p) }).unwrap_or_default();
+            println!("    {:<20} {:<12} {pos}", c.ident(), c.desc.clone().or_else(|| c.icao_type.clone()).unwrap_or_default().chars().take(12).collect::<String>());
+        }
+    }
+    if last.is_empty() {
+        println!("nothing heard from any receiver");
+    }
+    Ok(())
+}
+
 fn feeds_of(cfg: &Config) -> Vec<FeedId> {
-    let v: Vec<FeedId> = cfg.feeds.iter().filter_map(|f| FeedId::from_name(f)).filter(|f| !f.is_sea()).collect();
+    let v: Vec<FeedId> = cfg.feeds.iter().filter_map(|f| FeedId::from_name(f)).filter(|f| !f.is_sea() && !f.is_local()).collect();
     if v.is_empty() { FeedId::ALL.to_vec() } else { v }
+}
+
+/// Starts the ship feeds (when asked for, or when there's an AIS receiver) and your own ADS-B
+/// and Remote ID receivers. Returns the ship thread's settings, and what's wrong in the config.
+fn start_sources<M: Send + 'static>(cfg: &Config, stop: &Arc<AtomicBool>, tx: &mpsc::Sender<M>, wrap: fn(feed::Snapshot) -> M) -> (Option<ships::Shared>, Vec<String>) {
+    let mut errors = vec![];
+    let sea = ship_feeds_of(cfg);
+    let mut link = None;
+    if !sea.is_empty() || !cfg.sdr.ais.is_empty() {
+        // The key goes in before the thread starts, or its first look finds none and says so.
+        let shared: ships::Shared = Default::default();
+        if let Ok(mut w) = shared.lock() {
+            *w = ships::Wanted { key: cfg.ais_key(), view: None, world: cfg.ais_area == "world" };
+        }
+        errors.extend(ships::spawn(shared.clone(), sea, &cfg.sdr.ais, stop.clone(), tx.clone(), wrap));
+        link = Some(shared);
+    }
+    if !cfg.sdr.adsb.is_empty() {
+        errors.extend(local::spawn(&cfg.sdr.adsb, stop.clone(), tx.clone(), wrap));
+    }
+    if !cfg.sdr.remote_id.is_empty() {
+        errors.extend(drones::spawn(&cfg.sdr.remote_id, stop.clone(), tx.clone(), wrap));
+    }
+    (link, errors)
 }
 
 /// The ship feeds asked for (none, if the list is empty).
@@ -265,18 +428,10 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Msg>();
     let stop = Arc::new(AtomicBool::new(false));
     let mut ship_link = None;
+    let mut source_errors = vec![];
     if !demo {
         feed::spawn(feeds_of(&cfg), Duration::from_secs_f64(cfg.poll_seconds), stop.clone(), tx.clone(), Msg::Snapshot);
-        let sea = ship_feeds_of(&cfg);
-        if !sea.is_empty() {
-            // The key goes in before the thread starts, or its first look finds none and says so.
-            let shared: ships::Shared = Default::default();
-            if let Ok(mut w) = shared.lock() {
-                *w = ships::Wanted { key: cfg.ais_key(), view: None, world: cfg.ais_area == "world" };
-            }
-            ships::spawn(shared.clone(), sea, stop.clone(), tx.clone(), Msg::Snapshot);
-            ship_link = Some(shared);
-        }
+        (ship_link, source_errors) = start_sources(&cfg, &stop, &tx, Msg::Snapshot);
     }
     if cfg.check_updates {
         let tx = tx.clone();
@@ -295,6 +450,9 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     app.dot_aspect = aspect;
     app.ships = ship_link;
     app.push_ship_settings();
+    for e in source_errors {
+        app.push_log(now(), app::EvKind::Warn, e.to_uppercase());
+    }
     if !intro && matches!(app.overlay, app::Overlay::Intro { .. }) {
         app.overlay = app::Overlay::None;
     }
@@ -308,11 +466,15 @@ fn run(mut cfg: Config, demo: bool, intro: bool) -> Result<()> {
     if !app.home_changed {
         keep.home = saved_home;
     }
-    // `picket ais-key` may have set a key while this scope was open: keep that one.
-    if !app.key_changed
-        && let Ok(disk) = Config::load()
-    {
-        keep.aisstream_key = disk.aisstream_key;
+    // `picket ais-key` and `picket watchlist` may have changed things while this scope was
+    // open: keep theirs unless this run changed the same thing.
+    if let Ok(disk) = Config::load() {
+        if !app.key_changed {
+            keep.aisstream_key = disk.aisstream_key;
+        }
+        if !app.watch_changed {
+            keep.watchlist = disk.watchlist;
+        }
     }
     if let Err(e) = keep.save() {
         eprintln!("couldn't save settings: {e:#}");
@@ -406,7 +568,7 @@ fn collect_ships_until(cfg: &Config, home: geo::LatLon, seconds: u64, done: impl
     }
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    ships::spawn(shared, sea, stop.clone(), tx, |s| s);
+    ships::spawn(shared, sea, &cfg.sdr.ais, stop.clone(), tx, |s| s);
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut last = None;
     while let Some(left) = until.checked_duration_since(Instant::now()) {
@@ -780,6 +942,10 @@ fn render(mut cfg: Config, size: &str, seconds: f64, live: bool, select: Option<
         Some("intro") => app::Overlay::Intro { start: t - 2.2 },
         Some("notable") => app::Overlay::Notable { since: t - 86400.0 },
         Some("stats") => app::Overlay::Stats,
+        Some("lookup") => match &app.selected {
+            Some(h) => app::Overlay::Lookup { hex: h.clone() },
+            None => app::Overlay::None,
+        },
         _ => app::Overlay::None,
     };
     if overlay == Some("replay") {

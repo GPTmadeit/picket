@@ -326,7 +326,7 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
     let max = r.right() - 1;
     let inner_h = r.height.saturating_sub(2);
     let log_h = (inner_h / 4).clamp(3, 10);
-    let card_h: u16 = if app.selected.is_some() { 13 } else { 3 };
+    let card_h: u16 = if app.selected.is_some() { 15 } else { 3 };
     let list_h = inner_h.saturating_sub(log_h + card_h + 2);
     let card_h = if list_h < 4 { inner_h.saturating_sub(log_h + 2 + 4).min(card_h) } else { card_h };
     let list_h = inner_h.saturating_sub(log_h + card_h + 2);
@@ -475,6 +475,75 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
             line(buf, &mut y, &[("no track selected", pal.text_dim, false)]);
             line(buf, &mut y, &[("tab", pal.accent, true), (" next   ", pal.text_dim, false), ("click", pal.accent, true), (" a blip", pal.text_dim, false)]);
         }
+        Some(t) if t.c.drone.is_some() => {
+            let d = t.c.drone.as_ref().expect("checked");
+            let v = app.visible.iter().find(|v| v.hex == t.c.hex);
+            let ident = t.c.short_ident();
+            let role = format!("{} {}", t.info.role.symbol(), t.info.role.name());
+            let gap = (iw as usize).saturating_sub(ident.chars().count() + role.chars().count() + 3);
+            line(buf, &mut y, &[(&ident, pal.text_hi, true), (&" ".repeat(gap), pal.text, false), (&role, pal.accent, false)]);
+            let mut kind = crate::odid::ua_type_text(d.ua_type).to_string();
+            if let Some(m) = crate::osint::drone_maker(&d.id) {
+                kind.push_str(&format!(" · {m}"));
+            }
+            if let Some(c) = d.eu_class.filter(|c| *c > 0) {
+                kind.push_str(&format!(" · EU C{}", c - 1));
+            }
+            line(buf, &mut y, &[(&kind, pal.text, false)]);
+            let id = if d.id.is_empty() { "NO ID BROADCAST".to_string() } else { format!("{} {}", crate::odid::id_type_text(d.id_type), d.id) };
+            line(buf, &mut y, &[(&id.chars().take(iw as usize - 2).collect::<String>(), pal.text_dim, false)]);
+            let op = d.operator_id.as_ref().map(|o| format!("OPR ID {o}")).unwrap_or_else(|| "NO OPERATOR ID".into());
+            line(buf, &mut y, &[(&op, pal.text_dim, false)]);
+            let mut alt = match t.c.alt {
+                Some(crate::feed::Altitude::Ground) => "ON GROUND".to_string(),
+                Some(crate::feed::Altitude::Feet(f)) => format!("ALT {:.0} M", f as f64 * 0.3048),
+                None => "ALT ---".into(),
+            };
+            if let Some(h) = d.height_m {
+                alt.push_str(&format!("  HGT {h:.0} M {}", if d.height_agl { "AGL" } else { "TKOF" }));
+            }
+            if let Some(vr) = t.c.vrate.filter(|v| v.abs() >= 20) {
+                alt.push_str(&format!("  {}{:.1}", if vr > 0 { '↑' } else { '↓' }, vr as f64 / 196.85));
+            }
+            let high = t.flags & crate::osint::Flag::High.bit() != 0;
+            line(buf, &mut y, &[(&alt, if high { pal.warn } else { pal.text }, false)]);
+            let mut spd = format!("SPD {}", t.c.gs.map(|g| format!("{:.1} M/S", g / 1.943_844)).unwrap_or("---".into()));
+            if let Some(trk) = t.c.track {
+                spd.push_str(&format!("  TRK {trk:03.0}°"));
+            }
+            line(buf, &mut y, &[(&spd, pal.text, false)]);
+            let age = t.pos_age(now);
+            let status = crate::odid::status_text(d.status);
+            let rssi = d.rssi.map(|r| format!(" {r}dBm")).unwrap_or_default();
+            let sc = if d.status >= 3 { pal.alert } else { pal.text };
+            line(buf, &mut y, &[(status, sc, d.status >= 3), (&format!("  RID {}{rssi}  AGE {}", d.via, fmt_secs(age)), pal.text_dim, false)]);
+            if let Some(v) = v {
+                let rng = format!("RNG {}  BRG {:03.0}°  HELD {}", crate::app::fmt_short_range(v.range), v.bearing, fmt_secs(now - t.first_seen));
+                line(buf, &mut y, &[(&rng, pal.text, false)]);
+                match d.op_pos {
+                    Some(op) => {
+                        let (r, b) = geo::range_bearing(op, v.pos);
+                        let (hr, hb) = geo::range_bearing(app.home, op);
+                        let what = if d.op_kind == 0 { "TAKE-OFF" } else { "OPERATOR" };
+                        line(buf, &mut y, &[(&format!("{what} {} {:03.0}° FROM YOU", crate::app::fmt_short_range(hr), hb), pal.accent, true)]);
+                        line(buf, &mut y, &[(&format!("  DRONE {} {:03.0}° FROM IT", crate::app::fmt_short_range(r), b), pal.text_dim, false)]);
+                        if !app.cfg.mask_position {
+                            line(buf, &mut y, &[(&format!("  {}", geo::fmt_dm(op)), pal.text_dim, false)]);
+                        }
+                    }
+                    None => line(buf, &mut y, &[("NO OPERATOR POSITION", pal.warn, false)]),
+                }
+                if app.cfg.mask_position {
+                    line(buf, &mut y, &[("POS MASKED", pal.text_dim, false)]);
+                } else {
+                    line(buf, &mut y, &[(&format!("POS {}", geo::fmt_dm(v.pos)), pal.text_dim, false)]);
+                }
+            }
+            if let Some(sid) = &d.self_id {
+                line(buf, &mut y, &[(&format!("SAYS \"{sid}\""), pal.text_dim, false)]);
+            }
+            intel_lines(buf, &mut y, card_end, ix, max, iw, t, pal);
+        }
         Some(t) if t.c.ship.is_some() => {
             let s = t.c.ship.as_ref().expect("checked");
             let v = app.visible.iter().find(|v| v.hex == t.c.hex);
@@ -548,6 +617,7 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
                     }
                 }
             }
+            intel_lines(buf, &mut y, card_end, ix, max, iw, t, pal);
         }
         Some(t) => {
             let v = app.visible.iter().find(|v| v.hex == t.c.hex);
@@ -641,6 +711,7 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
                     }
                 }
             }
+            intel_lines(buf, &mut y, card_end, ix, max, iw, t, pal);
             let alts: Vec<i32> = t.hist.iter().filter_map(|h| h.alt).collect();
             if alts.len() >= 2 {
                 let spark = sparkline(&alts, iw as usize - 8);
@@ -667,11 +738,44 @@ fn panel(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Palette) {
             EvKind::Activity => pal.accent,
             EvKind::Lost => pal.text_dim,
             EvKind::Info => pal.info,
+            EvKind::Watch | EvKind::Flag => pal.warn,
         };
         let mut x = text(buf, ix + 1, y, max, &ts, pal.text_dim, false);
         x = text(buf, x + 1, y, max, l.kind.tag(), c, true);
         let body = if app.cfg.mask_position && l.text.starts_with("AO SET") { "AO SET (MASKED)".to_string() } else { l.text.clone() };
         text(buf, x + 1, y, max, &body, pal.text, false);
+    }
+}
+
+/// The analyst's lines on a track card: watchlist, flags, what the squawk means, and which
+/// feeds and receivers heard it.
+#[allow(clippy::too_many_arguments)]
+fn intel_lines(buf: &mut Buffer, y: &mut u16, end: u16, ix: u16, max: u16, iw: u16, t: &crate::tracks::Track, pal: &Palette) {
+    let mut parts: Vec<(String, Rgb)> = vec![];
+    if let Some(w) = &t.watched {
+        parts.push((format!("WATCH {}", w.to_uppercase()), pal.warn));
+    }
+    for f in crate::osint::Flag::of(t.flags) {
+        parts.push((f.tag().to_string(), pal.warn));
+    }
+    if let Some(m) = t.c.squawk.as_deref().and_then(crate::milinfo::squawk_meaning).filter(|_| t.emergency().is_none()) {
+        parts.push((format!("SQK {m}"), pal.text));
+    }
+    if !parts.is_empty() && *y < end {
+        let mut x = ix + 1;
+        for (i, (p, c)) in parts.iter().enumerate() {
+            if i > 0 {
+                x = text(buf, x, *y, max, " · ", pal.text_dim, false);
+            }
+            x = text(buf, x, *y, max, p, *c, true);
+        }
+        *y += 1;
+    }
+    let via = crate::feed::FeedId::names_of(t.c.feeds);
+    if !via.is_empty() && *y < end {
+        let s: String = format!("VIA {via}").chars().take(iw as usize - 2).collect();
+        text(buf, ix + 1, *y, max, &s, pal.text_dim, false);
+        *y += 1;
     }
 }
 
@@ -690,11 +794,34 @@ fn overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         Overlay::Intro { start } => intro(buf, area, app, pal, app.now - start),
         Overlay::Notable { since } => notable(buf, area, app, pal, *since),
         Overlay::Stats => stats(buf, area, app, pal),
+        Overlay::Lookup { hex } => lookup(buf, area, app, pal, hex),
     }
 }
 
+fn lookup(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette, hex: &str) {
+    let Some(t) = app.tracks.get(hex) else { return };
+    let links = crate::osint::links(&t.c, t.estimate(app.now));
+    let r = center_box(area, 96, links.len() as u16 + 9);
+    frame_box(buf, r, pal, &format!("LOOK UP · {}", t.c.ident()), true);
+    let max = r.right() - 2;
+    let mut y = r.y + 2;
+    let names = crate::osint::names(&t.c).join("  ");
+    text(buf, r.x + 3, y, max, &format!("goes by  {names}"), pal.text_dim, false);
+    y += 2;
+    for (i, (what, url)) in links.iter().enumerate() {
+        let x = text(buf, r.x + 3, y, max, &format!("{} ", i + 1), pal.accent, true);
+        let x = text(buf, x, y, max, &format!("{what:<22}"), pal.text, false);
+        let shown: String = url.chars().take((max.saturating_sub(x)) as usize).collect();
+        text(buf, x, y, max, &shown, pal.text_dim, false);
+        y += 1;
+    }
+    y += 1;
+    text(buf, r.x + 3, y, max, "a number opens it in your browser · y copies them all · other keys close", pal.text_dim, false);
+    text(buf, r.x + 3, y + 1, max, "opening a link tells that site which contact you're looking at, not where you are", pal.text_dim, false);
+}
+
 fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 78, 39);
+    let r = center_box(area, 80, 42);
     frame_box(buf, r, pal, "PICKET · KEYS", true);
     let keys: &[(&str, &str)] = &[
         ("+ - [ ] wheel", "zoom the range in and out"),
@@ -704,7 +831,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("enter / f", "centre on the selected track / follow it"),
         ("esc", "clear the filter, then the selection"),
         ("g", "go to an address, a place, or lat, lon"),
-        ("/", "filter: callsign, name, type, role, country, AIR, SEA"),
+        ("/", "filter: callsign, name, type, role, country, AIR, SEA, UAS"),
         ("a", "ships: enter your free aisstream.io key"),
         ("l", "data tags: full, brief, off"),
         ("m", "map layers, and aircraft / ships on or off"),
@@ -714,6 +841,8 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("e", "most notable: top contacts now, top sightings today"),
         ("r", "replay the last day near you, sped up (space, ←→, < >)"),
         ("i", "intel: 30 days of sightings, busiest hours, top types"),
+        ("O  y", "look the selected contact up (OSINT links) / copy its first link"),
+        ("w  x", "watchlist the selected contact / export the scope (KML, GeoJSON, CSV)"),
         ("b  p  P", "alert bell, side panel, mask your position"),
         ("q", "quit (settings are saved)"),
     ];
@@ -749,7 +878,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         }
     }
     y += 1;
-    let legend = "⌂ home  ⊕ military airfield  · city  [◆] selected  ↗ nearest off-scope";
+    let legend = "⌂ home  ⊕ military airfield  · city  [◆] selected  ↗ off-scope  ▵ drone operator";
     text(buf, r.x + 3, y, max, legend, pal.text_dim, false);
     y += 1;
     text(buf, r.x + 3, y, max, "tags: CALLSIGN TYPE / ALT(100s ft)↑↓ SPEED(kt) · ships: NAME ROLE / KT", pal.text_dim, false);
@@ -765,7 +894,12 @@ fn help(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
             break;
         }
         let x = text(buf, r.x + 3, y, max, &format!("{:<12}", st.id.name()), pal.accent, true);
-        let what = if st.id.is_sea() { "military ships" } else { "military aircraft" };
+        let what = match st.id {
+            FeedId::RemoteId => "drones",
+            FeedId::SdrAdsb => "aircraft kept",
+            id if id.is_sea() => "military ships",
+            _ => "military aircraft",
+        };
         let (line, c) = if st.error.as_deref() == Some(crate::ships::CONNECTING) {
             ("CONNECTING…".to_string(), pal.text_dim)
         } else if st.error.as_deref() == Some(crate::ships::NO_KEY) {
@@ -989,7 +1123,7 @@ fn stats(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
 }
 
 fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
-    let r = center_box(area, 46, 23);
+    let r = center_box(area, 46, 24);
     frame_box(buf, r, pal, "MAP LAYERS", true);
     let l = &app.cfg.layers;
     let items = [
@@ -1004,11 +1138,16 @@ fn layers(buf: &mut Buffer, area: Rect, app: &App, pal: &Palette) {
         ("aircraft", l.aircraft),
         ("ships", l.ships),
         ("US military installations ▪", l.installations),
+        ("civil drones (Remote ID)", l.drones),
     ];
     let max = r.right() - 2;
     for (i, (name, on)) in items.iter().enumerate() {
         let y = r.y + 2 + i as u16;
-        let key = if i == 10 { "u".to_string() } else { ((i + 1) % 10).to_string() };
+        let key = match i {
+            10 => "u".to_string(),
+            11 => "d".to_string(),
+            _ => ((i + 1) % 10).to_string(),
+        };
         let x = text(buf, r.x + 3, y, max, &format!("{key} "), pal.accent, true);
         let x = text(buf, x, y, max, if *on { "[■] " } else { "[ ] " }, if *on { pal.accent } else { pal.text_dim }, true);
         text(buf, x, y, max, name, if *on { pal.text } else { pal.text_dim }, false);

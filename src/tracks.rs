@@ -20,6 +20,9 @@ const SEA_COAST_S: f64 = 600.0;
 const SEA_HISTORY_S: f64 = 3600.0;
 
 fn classify(c: &Contact) -> TypeInfo {
+    if c.is_drone() {
+        return TypeInfo { role: milinfo::Role::Drone, name: None };
+    }
     match &c.ship {
         Some(s) => TypeInfo { role: s.role, name: None },
         None => milinfo::classify(c.icao_type.as_deref(), c.desc.as_deref(), c.category.as_deref()),
@@ -27,12 +30,13 @@ fn classify(c: &Contact) -> TypeInfo {
 }
 
 fn notable(c: &Contact) -> Option<&'static str> {
-    if c.is_sea() { None } else { milinfo::notable(c.icao_type.as_deref(), c.callsign.as_deref(), &c.hex) }
+    if c.is_sea() || c.is_drone() { None } else { milinfo::notable(c.icao_type.as_deref(), c.callsign.as_deref(), &c.hex) }
 }
 
 fn country(c: &Contact) -> Option<&'static str> {
     match &c.ship {
         Some(s) => crate::naval::country_of_mmsi(s.mmsi),
+        None if c.is_drone() => None,
         None => milinfo::country_of(&c.hex),
     }
 }
@@ -65,6 +69,17 @@ pub struct Track {
     pub announced: bool,
     pub close_alerted: bool,
     pub emergency_alerted: bool,
+    /// `osint::Flag` bits that hold now, and the ones already logged.
+    pub flags: u16,
+    pub flags_said: u16,
+    /// When the position last jumped further than the contact could travel.
+    pub jump_at: Option<f64>,
+    pub jump_nm: f64,
+    /// A ship's earlier name, when it changed while tracked.
+    pub renamed_from: Option<String>,
+    /// The watchlist entry this matches, and whether that's been announced.
+    pub watched: Option<String>,
+    pub watch_alerted: bool,
 }
 
 impl Track {
@@ -85,8 +100,16 @@ impl Track {
             announced: false,
             close_alerted: false,
             emergency_alerted: false,
+            flags: 0,
+            flags_said: 0,
+            jump_at: None,
+            jump_nm: 0.0,
+            renamed_from: None,
+            watched: None,
+            watch_alerted: false,
         };
         t.record();
+        t.flags = crate::osint::assess(&t);
         t
     }
 
@@ -94,10 +117,27 @@ impl Track {
         let reclassify = c.icao_type != self.c.icao_type || c.desc != self.c.desc || c.category != self.c.category || c.ship.as_ref().map(|s| s.role) != self.c.ship.as_ref().map(|s| s.role);
         // Keep a position we already had if the new report has none, or an older one.
         let mut c = c;
+        // Another feed (your own receiver, say) may not carry what the last one said about who it is.
+        if c.domain == self.c.domain {
+            c.keep_identity_from(&self.c);
+            c.feeds |= self.c.feeds;
+        }
         if c.pos.is_none() || c.pos_time < self.c.pos_time {
             c.pos = self.c.pos;
             c.pos_time = self.c.pos_time;
             c.pos_is_last_known = self.c.pos_is_last_known;
+        } else if let (Some(p), Some(last), false) = (c.pos, self.hist.back(), c.pos_is_last_known)
+            && c.pos_time > last.t
+            && let Some(d) = crate::osint::jump(last, p, c.pos_time, &c)
+        {
+            self.jump_at = Some(c.pos_time);
+            self.jump_nm = d;
+        }
+        if c.ship.is_some()
+            && let (Some(old), Some(new)) = (&self.c.callsign, &c.callsign)
+            && !old.eq_ignore_ascii_case(new)
+        {
+            self.renamed_from = Some(old.clone());
         }
         self.c = c;
         self.notable = notable(&self.c);
@@ -106,6 +146,7 @@ impl Track {
         }
         self.last_listed = now;
         self.record();
+        self.flags = crate::osint::assess(self);
     }
 
     fn record(&mut self) {
@@ -125,6 +166,10 @@ impl Track {
 
     pub fn is_sea(&self) -> bool {
         self.c.is_sea()
+    }
+
+    pub fn is_drone(&self) -> bool {
+        self.c.is_drone()
     }
 
     pub fn alt_ft(&self) -> Option<i32> {

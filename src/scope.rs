@@ -607,6 +607,7 @@ struct Blip {
     emergency: bool,
     notable: bool,
     sea: bool,
+    drone: bool,
     sym: char,
     line1: String,
     line2: String,
@@ -669,6 +670,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
 
     // Targets, with their history dots and velocity leaders.
     let mut blips: Vec<Blip> = Vec::new();
+    // Drone operators (or take-off points): where, whose, and whether it's the take-off point.
+    let mut operators: Vec<(f64, f64, String, bool)> = Vec::new();
     for v in &app.visible {
         let Some(t) = app.tracks.get(&v.hex) else { continue };
         // A replay moves too fast for the beam's paint to keep up: everything shows where it is.
@@ -749,8 +752,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         {
             line(&mut cache.lead, &g, g.px(he, hn), (x, y), DOTTED, &mut 0, true);
         }
+        // A drone's operator, joined to it by a dotted line.
+        if let Some(d) = &t.c.drone
+            && let Some(op) = d.op_pos
+            && let Some((oe, on)) = proj.forward(op.lat, op.lon)
+        {
+            let (ox, oy) = g.px(oe, on);
+            if g.visible(ox, oy) {
+                line(&mut cache.lead, &g, (x, y), (ox, oy), DOTTED, &mut 0, true);
+                operators.push((ox, oy, t.c.short_ident(), d.op_kind == 0));
+            }
+        }
         let ident: String = t.c.short_ident().chars().take(8).collect();
         let (line1, line2) = match app.labels {
+            LabelMode::Full if t.is_drone() => (
+                format!("{ident} UAS"),
+                match t.c.drone.as_ref().and_then(|d| d.height_m) {
+                    Some(h) => format!("{h:.0}M {}", t.c.gs.map(|g| format!("{:.0}KT", g)).unwrap_or_default()),
+                    None => t.c.gs.map(|g| format!("{g:.0}KT")).unwrap_or_default(),
+                },
+            ),
             LabelMode::Full if t.is_sea() => (
                 format!("{ident} {}", t.info.role.code()),
                 match t.c.gs {
@@ -775,8 +796,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             selected: sel == Some(v.hex.as_str()),
             stale: t.is_stale(now),
             emergency,
-            notable: t.notable.is_some(),
+            notable: t.notable.is_some() || t.watched.is_some(),
             sea: t.is_sea(),
+            drone: t.is_drone(),
             sym: t.info.role.symbol(),
             line1,
             line2,
@@ -801,7 +823,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     // Bloom: each blip lights the cells round it a little, like phosphor.
     if fx && rich {
         for b in &blips {
-            let c = if b.emergency { pal.alert } else if b.notable { pal.warn } else if b.sea { pal.blip.mix(pal.info, 0.5) } else { pal.blip };
+            let c = if b.emergency {
+                pal.alert
+            } else if b.notable {
+                pal.warn
+            } else if b.sea {
+                pal.blip.mix(pal.info, 0.5)
+            } else if b.drone {
+                pal.blip.mix(pal.warn, 0.45)
+            } else {
+                pal.blip
+            };
             let k = if b.stale { 0.3 } else { b.bright.clamp(0.3, 1.0) };
             for (dx, dy, f) in [(0, 0, 0.32), (-1, 0, 0.14), (1, 0, 0.14), (0, -1, 0.09), (0, 1, 0.09), (-2, 0, 0.05), (2, 0, 0.05), (-1, -1, 0.04), (1, -1, 0.04), (-1, 1, 0.04), (1, 1, 0.04)] {
                 let (cx, cy) = (b.col + dx, b.row + dy);
@@ -989,9 +1021,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
     }
     let shown = app.visible.len();
     let sea_in = app.visible.iter().filter(|v| app.tracks.get(&v.hex).is_some_and(|t| t.is_sea())).count();
-    let mut tr = vec![(format!("{shown} MIL TRACKS"), pal.text_hi)];
+    let uas_in = app.visible.iter().filter(|v| app.tracks.get(&v.hex).is_some_and(|t| t.is_drone())).count();
+    let mut tr = vec![(format!("{} MIL TRACKS", shown - uas_in), pal.text_hi)];
+    if uas_in > 0 {
+        tr.push((format!("{uas_in} CIVIL DRONE{}", if uas_in == 1 { "" } else { "S" }), pal.warn));
+    }
     if app.ships.is_some() || sea_in > 0 {
-        tr.push((format!("AIR {} · SEA {sea_in}", shown - sea_in), pal.text_dim));
+        tr.push((format!("AIR {} · SEA {sea_in}", shown - sea_in - uas_in), pal.text_dim));
         tr.push((format!("{} AIR WORLDWIDE", app.global_count), pal.text_dim));
     } else {
         tr.push((format!("{} WORLDWIDE", app.global_count), pal.text_dim));
@@ -1102,7 +1138,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             blip_color(pal, b.bright)
         };
         // Ships take on the theme's info colour so they read apart from aircraft at a glance.
-        let color = if b.sea && !b.emergency { color.mix(pal.info, 0.5) } else { color };
+        let color = if b.sea && !b.emergency {
+            color.mix(pal.info, 0.5)
+        } else if b.drone && !b.emergency && !b.notable {
+            color.mix(pal.warn, 0.45)
+        } else {
+            color
+        };
         put(buf, area, b.col, b.row, &b.sym.to_string(), color, b.bright > 0.6 || b.selected);
         occ.mark(b.col, b.row, 1);
         if b.selected {
@@ -1123,6 +1165,22 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
             }
         }
         cache.hits.push((area.x + b.col.clamp(0, wi - 1) as u16, area.y + b.row.clamp(0, hi - 1) as u16, b.hex.clone()));
+    }
+
+    // Drone operators: a small triangle (a hollow square for a take-off point), tagged when there's room.
+    for (ox, oy, ident, home) in &operators {
+        let (col, row) = ((ox / 2.0) as i32, (oy / 4.0) as i32);
+        if occ.free(col, row, 1) {
+            let c = pal.warn.mix(pal.text, 0.3);
+            put(buf, area, col, row, if *home { "▫" } else { "▵" }, c, true);
+            occ.mark(col, row, 1);
+            let label = format!("{ident} {}", if *home { "HOME" } else { "OP" });
+            let len = label.chars().count() as i32;
+            if occ.free(col + 1, row, len + 1) {
+                put(buf, area, col + 2, row, &label, pal.text_dim.mix(pal.warn, 0.3), false);
+                occ.mark(col + 1, row, len + 1);
+            }
+        }
     }
 
     // Data tags: selected first, then nearest the centre.
@@ -1160,7 +1218,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, cache: &mut ScopeCache, now
         } else {
             pal.label.mix(pal.bg, (0.75 - b.bright).max(0.0) * 0.6)
         };
-        let tag = if b.sea && !b.emergency && !b.selected { tag.mix(pal.info, 0.35) } else { tag };
+        let tag = if b.sea && !b.emergency && !b.selected {
+            tag.mix(pal.info, 0.35)
+        } else if b.drone && !b.emergency && !b.selected {
+            tag.mix(pal.warn, 0.3)
+        } else {
+            tag
+        };
         put(buf, area, x, y, &b.line1, tag, b.selected);
         occ.mark(x, y, l1 + 1);
         if two {

@@ -18,10 +18,12 @@ pub enum Role {
     CoastGuard,
     Auxiliary,
     Vessel,
+    /// A civilian drone heard over Remote ID.
+    Drone,
 }
 
 impl Role {
-    pub const ALL: [Role; 14] = [
+    pub const ALL: [Role; 15] = [
         Role::Fighter,
         Role::Bomber,
         Role::Tanker,
@@ -36,6 +38,7 @@ impl Role {
         Role::CoastGuard,
         Role::Auxiliary,
         Role::Vessel,
+        Role::Drone,
     ];
 
     pub fn is_sea(self) -> bool {
@@ -58,6 +61,7 @@ impl Role {
             Role::CoastGuard => '◩',
             Role::Auxiliary => '◨',
             Role::Vessel => '◫',
+            Role::Drone => '◊',
         }
     }
 
@@ -77,6 +81,7 @@ impl Role {
             Role::CoastGuard => "CGD",
             Role::Auxiliary => "AUX",
             Role::Vessel => "VSL",
+            Role::Drone => "UAS",
         }
     }
 
@@ -96,6 +101,7 @@ impl Role {
             Role::CoastGuard => "COAST GUARD",
             Role::Auxiliary => "NAVAL AUXILIARY",
             Role::Vessel => "MILITARY VESSEL",
+            Role::Drone => "CIVIL DRONE",
         }
     }
 }
@@ -443,6 +449,87 @@ pub fn notable(icao_type: Option<&str>, callsign: Option<&str>, hex: &str) -> Op
     }
 }
 
+/// Address blocks set aside for military aircraft, for telling them apart in what your own
+/// receiver hears (the community feeds have their own lists). A commonly shared open-source
+/// list; coverage of smaller air forces is incomplete.
+const MIL_BLOCKS: &[(u32, u32)] = &[
+    (0xADF7C8, 0xAFFFFF), // US
+    (0x010070, 0x01008F), // EG
+    (0x0A4000, 0x0A4FFF), // DZ
+    (0x33FF00, 0x33FFFF), // IT
+    (0x350000, 0x37FFFF), // ES
+    (0x3AA000, 0x3AFFFF), // FR
+    (0x3B7000, 0x3BFFFF), // FR
+    (0x3EA000, 0x3EBFFF), // DE
+    (0x3F4000, 0x3FBFFF), // DE
+    (0x400000, 0x40003F), // GB
+    (0x43C000, 0x43CFFF), // GB
+    (0x444000, 0x446FFF), // AT
+    (0x44F000, 0x44FFFF), // BE
+    (0x457000, 0x457FFF), // BG
+    (0x45F400, 0x45F4FF), // DK
+    (0x468000, 0x4683FF), // GR
+    (0x473C00, 0x473C0F), // HU
+    (0x478100, 0x4781FF), // NO
+    (0x480000, 0x480FFF), // NL
+    (0x48D800, 0x48D87F), // PL
+    (0x497C00, 0x497CFF), // PT
+    (0x498420, 0x49842F), // CZ
+    (0x4B7000, 0x4B7FFF), // CH
+    (0x4B8200, 0x4B82FF), // TR
+    (0x506F00, 0x506FFF), // SI
+    (0x70C070, 0x70C07F), // OM
+    (0x710258, 0x71028F), // SA
+    (0x710380, 0x71039F), // SA
+    (0x738A00, 0x738AFF), // IL
+    (0x7C822E, 0x7C84FF), // AU
+    (0x7C8800, 0x7C88FF), // AU
+    (0x7C9000, 0x7CBFFF), // AU
+    (0x7D0000, 0x7FFFFF), // AU
+    (0x800200, 0x8002FF), // IN
+    (0xC20000, 0xC3FFFF), // CA
+    (0xE40000, 0xE41FFF), // BR
+    (0xE80600, 0xE806FF), // CL
+];
+
+pub fn in_military_block(hex: &str) -> bool {
+    parse_hex(hex).is_some_and(|a| MIL_BLOCKS.iter().any(|(lo, hi)| (*lo..=*hi).contains(&a)))
+}
+
+/// Callsign prefixes only air forces and their transport commands use, followed by a number.
+const MIL_CALLSIGNS: &[&str] = &[
+    "RCH", "REACH", "CNV", "PAT", "SAM", "SPAR", "VENUS", "DUKE", "TOPCAT", "NAVY", "ARMY", "EVAC", "KING", "JAKE", "PEDRO", "TEAL", "HOMER",
+    "ETHYL", "PACK", "GOLD", "BOLT", "FORTE", "GORDO", "IRON", "SNTRY", "LAGR", "QUID", "TARTN", "RRR", "ASCOT", "KITTY", "CFC", "GAF", "GAM", "CTM",
+    "COTAM", "BAF", "NATO", "MMF", "IAM", "AME", "PLF", "HUAF", "TUAF",
+];
+
+pub fn military_callsign(cs: &str) -> bool {
+    let cs = cs.trim().to_ascii_uppercase();
+    MIL_CALLSIGNS.iter().any(|p| cs.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.len() <= 5 && r.chars().all(|c| c.is_ascii_alphanumeric()) && r.chars().next().is_some_and(|c| c.is_ascii_digit())))
+}
+
+/// What a squawk is generally used for, beyond the three emergency codes. These differ by
+/// country; the meaning shown is the usual one.
+pub fn squawk_meaning(sq: &str) -> Option<&'static str> {
+    match sq {
+        "7500" => Some("HIJACK"),
+        "7600" => Some("RADIO FAILURE"),
+        "7700" => Some("EMERGENCY"),
+        "7400" => Some("UAV LOST LINK"),
+        "7777" => Some("INTERCEPT / AIR DEFENCE (US)"),
+        "0000" => Some("MILITARY / NO DISCRETE CODE"),
+        "1277" => Some("SEARCH AND RESCUE (US)"),
+        "1200" => Some("VFR (N. AMERICA)"),
+        "7000" => Some("VFR (EUROPE)"),
+        "2000" => Some("NO CODE ASSIGNED"),
+        "4000" => Some("MILITARY OPS / WARNING AREA (US)"),
+        "7001" => Some("LOW-LEVEL MILITARY (UK)"),
+        "7004" => Some("AEROBATICS / DISPLAY"),
+        "0030" => Some("FIR LOST (UK)"),
+        _ => None,
+    }
+}
+
 pub fn emergency_squawk(sq: &str) -> Option<&'static str> {
     match sq {
         "7500" => Some("HIJACK"),
@@ -455,6 +542,22 @@ pub fn emergency_squawk(sq: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn military_blocks_and_callsigns() {
+        assert!(in_military_block("ae1460"));
+        assert!(in_military_block("43C6E1"));
+        assert!(!in_military_block("a12345"), "US civil");
+        assert!(!in_military_block("~ae1460"), "non-ICAO addresses don't count");
+        assert!(military_callsign("RCH871"));
+        assert!(military_callsign("ascot4"));
+        assert!(military_callsign("NATO01"));
+        assert!(!military_callsign("RCHXYZ"));
+        assert!(!military_callsign("SAMSUNG"));
+        assert!(!military_callsign("UAL123"));
+        assert_eq!(squawk_meaning("7400"), Some("UAV LOST LINK"));
+        assert_eq!(squawk_meaning("4521"), None);
+    }
 
     #[test]
     fn type_designators_win_over_guesses() {

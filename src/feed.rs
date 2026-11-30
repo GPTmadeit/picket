@@ -17,6 +17,12 @@ pub enum FeedId {
     AdsbLol,
     AisStream,
     Digitraffic,
+    /// Your own ADS-B receiver (readsb, dump1090, tar1090, SBS-1).
+    SdrAdsb,
+    /// Your own AIS receiver (NMEA from AIS-catcher, rtl_ais...).
+    SdrAis,
+    /// Drone Remote ID: Bluetooth, or a receiver sending it on.
+    RemoteId,
 }
 
 impl FeedId {
@@ -24,6 +30,8 @@ impl FeedId {
     pub const ALL: [FeedId; 2] = [FeedId::AdsbFi, FeedId::AdsbLol];
     /// The ship feeds.
     pub const SEA: [FeedId; 2] = [FeedId::AisStream, FeedId::Digitraffic];
+    /// What your own receivers bring.
+    pub const LOCAL: [FeedId; 3] = [FeedId::SdrAdsb, FeedId::SdrAis, FeedId::RemoteId];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -31,6 +39,9 @@ impl FeedId {
             FeedId::AdsbLol => "adsb.lol",
             FeedId::AisStream => "aisstream",
             FeedId::Digitraffic => "digitraffic",
+            FeedId::SdrAdsb => "sdr-adsb",
+            FeedId::SdrAis => "sdr-ais",
+            FeedId::RemoteId => "remote-id",
         }
     }
 
@@ -41,6 +52,9 @@ impl FeedId {
             FeedId::AdsbLol => "ADSB.LOL",
             FeedId::AisStream => "AIS",
             FeedId::Digitraffic => "FI-AIS",
+            FeedId::SdrAdsb => "SDR",
+            FeedId::SdrAis => "SDR-AIS",
+            FeedId::RemoteId => "RID",
         }
     }
 
@@ -50,6 +64,7 @@ impl FeedId {
             FeedId::AdsbLol => "https://api.adsb.lol/v2/mil",
             FeedId::AisStream => "wss://stream.aisstream.io/v0/stream",
             FeedId::Digitraffic => "https://meri.digitraffic.fi/api/ais/v1",
+            FeedId::SdrAdsb | FeedId::SdrAis | FeedId::RemoteId => "",
         }
     }
 
@@ -68,16 +83,29 @@ impl FeedId {
             FeedId::AdsbLol => 2,
             FeedId::AisStream => 4,
             FeedId::Digitraffic => 8,
+            FeedId::SdrAdsb => 16,
+            FeedId::SdrAis => 32,
+            FeedId::RemoteId => 64,
         }
     }
 
     pub fn is_sea(self) -> bool {
-        FeedId::SEA.contains(&self)
+        FeedId::SEA.contains(&self) || self == FeedId::SdrAis
+    }
+
+    pub fn is_local(self) -> bool {
+        FeedId::LOCAL.contains(&self)
+    }
+
+    /// The feeds in a `feeds` bit set, by short name ("ADSB.FI+SDR").
+    pub fn names_of(bits: u8) -> String {
+        let all = FeedId::ALL.into_iter().chain(FeedId::SEA).chain(FeedId::LOCAL);
+        all.filter(|f| bits & f.bit() != 0).map(|f| f.short()).collect::<Vec<_>>().join("+")
     }
 
     pub fn from_name(s: &str) -> Option<FeedId> {
         let s = s.trim().trim_end_matches(".io");
-        FeedId::ALL.into_iter().chain(FeedId::SEA).find(|f| f.name().eq_ignore_ascii_case(s))
+        FeedId::ALL.into_iter().chain(FeedId::SEA).chain(FeedId::LOCAL).find(|f| f.name().eq_ignore_ascii_case(s))
     }
 }
 
@@ -86,6 +114,8 @@ impl FeedId {
 pub enum Domain {
     Air,
     Sea,
+    /// Civilian drones heard over Remote ID.
+    Drone,
 }
 
 impl Domain {
@@ -93,6 +123,7 @@ impl Domain {
         match self {
             Domain::Air => 1,
             Domain::Sea => 2,
+            Domain::Drone => 4,
         }
     }
 
@@ -100,6 +131,7 @@ impl Domain {
         match self {
             Domain::Air => "AIR",
             Domain::Sea => "SEA",
+            Domain::Drone => "UAS",
         }
     }
 }
@@ -118,6 +150,46 @@ pub struct ShipInfo {
     pub heading: Option<f64>,
 }
 
+/// What Remote ID says about a drone beyond where it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DroneInfo {
+    /// Serial number or registration, as broadcast.
+    pub id: String,
+    pub id_type: u8,
+    pub ua_type: u8,
+    /// 0 undeclared, 1 ground, 2 airborne, 3 emergency, 4 RID failure.
+    pub status: u8,
+    pub height_m: Option<f64>,
+    pub height_agl: bool,
+    /// Where the operator is (or the take-off point, see `op_kind`).
+    pub op_pos: Option<LatLon>,
+    pub op_kind: u8,
+    pub operator_id: Option<String>,
+    pub self_id: Option<String>,
+    pub eu_class: Option<u8>,
+    pub mac: Option<String>,
+    pub rssi: Option<i32>,
+    /// How it was heard: "BLE", "WIFI", "COT", "UDP"...
+    pub via: String,
+}
+
+/// How much a position can be trusted, from ADS-B's integrity and accuracy figures.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gnss {
+    pub nic: Option<u8>,
+    pub nac_p: Option<u8>,
+    /// readsb noticed the aircraft lose GPS (jamming, spoofing or a fault) this many seconds ago.
+    pub lost_ago: Option<f64>,
+}
+
+impl Gnss {
+    /// readsb saw GPS drop out, or the aircraft reports a low (but not zero, which old
+    /// transponders send for "unknown") integrity: often GNSS jamming or spoofing nearby.
+    pub fn degraded(&self) -> bool {
+        self.lost_ago.is_some_and(|a| a < 600.0) || (self.nic.is_some_and(|n| (1..=4).contains(&n)) && self.nac_p.is_none_or(|n| n < 8))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Altitude {
     Ground,
@@ -132,6 +204,7 @@ pub enum Source {
     Adsr,
     ModeS,
     Ais,
+    RemoteId,
     Other,
 }
 
@@ -155,6 +228,7 @@ impl Source {
             Source::Adsr => "ADS-R",
             Source::ModeS => "MODE-S",
             Source::Ais => "AIS",
+            Source::RemoteId => "REMOTE ID",
             Source::Other => "OTHER",
         }
     }
@@ -168,6 +242,8 @@ pub struct Contact {
     pub hex: String,
     pub domain: Domain,
     pub ship: Option<ShipInfo>,
+    pub drone: Option<DroneInfo>,
+    pub gnss: Option<Gnss>,
     pub callsign: Option<String>,
     pub reg: Option<String>,
     pub icao_type: Option<String>,
@@ -204,6 +280,8 @@ impl Contact {
             hex: hex.to_string(),
             domain: Domain::Air,
             ship: None,
+            drone: None,
+            gnss: None,
             callsign: None,
             reg: None,
             icao_type: None,
@@ -234,6 +312,19 @@ impl Contact {
         self.domain == Domain::Sea
     }
 
+    pub fn is_drone(&self) -> bool {
+        self.domain == Domain::Drone
+    }
+
+    /// Keeps what one feed knows about an aircraft's identity when a report from another (a
+    /// local receiver, say) doesn't carry it.
+    pub fn keep_identity_from(&mut self, o: &Contact) {
+        macro_rules! keep {
+            ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = o.$f.clone(); } )* };
+        }
+        keep!(callsign, reg, icao_type, desc, operator, year, category);
+    }
+
     /// Ground vehicles and fixed transmitters ride along in the military list; they aren't air traffic.
     pub fn is_surface_thing(&self) -> bool {
         let cat = self.category.as_deref().unwrap_or("");
@@ -246,6 +337,12 @@ impl Contact {
     pub fn short_ident(&self) -> String {
         match (&self.ship, &self.callsign) {
             (Some(s), Some(n)) => crate::naval::short_name(n, s.mmsi),
+            // A drone serial is long; its tail is what tells two apart.
+            _ if self.drone.is_some() => {
+                let id = self.ident();
+                let n = id.chars().count();
+                if n > 8 { id.chars().skip(n - 8).collect() } else { id }
+            }
             _ => self.ident(),
         }
     }
@@ -259,7 +356,7 @@ impl Contact {
         macro_rules! fill {
             ($($f:ident),*) => { $( if self.$f.is_none() { self.$f = o.$f.clone(); } )* };
         }
-        fill!(callsign, reg, icao_type, desc, operator, year, category, squawk, emergency, alt, alt_geom, gs, track, vrate, sel_alt, mach, ias);
+        fill!(callsign, reg, icao_type, desc, operator, year, category, squawk, emergency, alt, alt_geom, gs, track, vrate, sel_alt, mach, ias, gnss);
         self.seen_time = self.seen_time.max(o.seen_time);
         self.feeds |= o.feeds;
     }
@@ -282,7 +379,7 @@ fn i(v: &Value, k: &str) -> Option<i32> {
     f(v, k).map(|x| x.round() as i32)
 }
 
-fn parse_one(v: &Value, now: f64, feed: u8) -> Option<Contact> {
+pub fn parse_one(v: &Value, now: f64, feed: u8) -> Option<Contact> {
     let hex = s(v, "hex")?.to_ascii_lowercase();
     let mut c = Contact::blank(&hex);
     // Some transponders send '@' (blank in the six-bit charset) instead of a callsign.
@@ -310,6 +407,14 @@ fn parse_one(v: &Value, now: f64, feed: u8) -> Option<Contact> {
     c.source = s(v, "type").map(|t| Source::parse(&t)).unwrap_or(Source::Other);
     c.seen_time = now - f(v, "seen").unwrap_or(0.0).max(0.0);
     c.feeds = feed;
+    let gnss = Gnss {
+        nic: f(v, "nic").map(|x| x as u8),
+        nac_p: f(v, "nac_p").map(|x| x as u8),
+        lost_ago: f(v, "gpsOkBefore").map(|t| if t > 1e11 { t / 1000.0 } else { t }).map(|t| (now - t).max(0.0)),
+    };
+    if gnss != Gnss::default() {
+        c.gnss = Some(gnss);
+    }
     if let (Some(lat), Some(lon)) = (f(v, "lat"), f(v, "lon")) {
         c.pos = Some(LatLon::new(lat, lon));
         c.pos_time = now - f(v, "seen_pos").unwrap_or(0.0).max(0.0);
@@ -379,11 +484,13 @@ pub struct FeedStatus {
     pub idle: bool,
     /// A line for the help screen's data-link section.
     pub detail: Option<String>,
+    /// Something to log as a warning, once (GNSS interference heard by your receiver).
+    pub alarm: Option<String>,
 }
 
 impl FeedStatus {
     pub fn new(id: FeedId, ok: bool) -> FeedStatus {
-        FeedStatus { id, ok, count: 0, latency_ms: 0, error: None, last_ok: None, idle: false, detail: None }
+        FeedStatus { id, ok, count: 0, latency_ms: 0, error: None, last_ok: None, idle: false, detail: None, alarm: None }
     }
 }
 

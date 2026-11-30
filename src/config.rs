@@ -28,12 +28,29 @@ pub struct Layers {
     pub ships: bool,
     /// US military installations, as bare icons.
     pub installations: bool,
+    /// Civilian drones heard over Remote ID, and their operators.
+    pub drones: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true, aircraft: true, ships: true, installations: true }
+        Layers { coast: true, borders: true, states: true, cities: true, bases: true, rings: true, trails: true, vectors: true, aircraft: true, ships: true, installations: true, drones: true }
     }
+}
+
+/// Your own receivers. Each is a URL; see the README for what each kind of receiver sends.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sdr {
+    /// ADS-B: "http://127.0.0.1:8080/data/aircraft.json" (readsb, dump1090-fa, tar1090) or
+    /// "sbs://127.0.0.1:30003" (anything with BaseStation output).
+    pub adsb: Vec<String>,
+    /// AIS as NMEA: "udp://0.0.0.0:10110" (AIS-catcher, rtl_ais), "tcp://host:port" or
+    /// "serial:///dev/ttyUSB0@38400".
+    pub ais: Vec<String>,
+    /// Drone Remote ID: "ble" (this computer's Bluetooth, Linux), "serial:///dev/ttyACM0" (an
+    /// ESP32 receiver), "udp://0.0.0.0:4242" (JSON or hex lines), "cot://239.2.3.1:6969" (DragonSync / TAK).
+    pub remote_id: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -87,6 +104,13 @@ pub struct Config {
     pub crt: bool,
     /// Trails coloured by altitude.
     pub alt_colors: bool,
+    pub sdr: Sdr,
+    /// Contacts to watch for anywhere in the world: an address, callsign, registration, MMSI,
+    /// ship name or drone serial, with * as a wildcard ("ae04c5", "RCH*", "*KUZNETSOV*").
+    pub watchlist: Vec<String>,
+    /// Send what's on the scope to TAK as Cursor on Target: "udp://239.2.3.1:6969" (the ATAK
+    /// SA multicast group) or a unicast "udp://host:port". Stays on your network.
+    pub cot_out: Option<String>,
 }
 
 impl Default for Config {
@@ -120,6 +144,9 @@ impl Default for Config {
             land_fill: true,
             crt: true,
             alt_colors: true,
+            sdr: Sdr::default(),
+            watchlist: vec![],
+            cot_out: None,
         }
     }
 }
@@ -196,6 +223,10 @@ impl Config {
         if !matches!(self.ais_area.as_str(), "view" | "world") {
             self.ais_area = "view".into();
         }
+        if self.cot_out.as_deref().is_some_and(|k| k.trim().is_empty()) {
+            self.cot_out = None;
+        }
+        self.watchlist.retain(|w| !w.trim().is_empty());
         if self.aisstream_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
             self.aisstream_key = None;
         }

@@ -50,7 +50,7 @@ impl Sighting {
     fn from_track(t: &Track, range: f64, brg: f64, now: f64) -> Sighting {
         Sighting {
             id: t.c.ship.as_ref().map(|s| s.mmsi.to_string()).unwrap_or_else(|| t.c.hex.clone()),
-            kind: if t.is_sea() { "sea".into() } else { "air".into() },
+            kind: kind_of(t).into(),
             ident: t.c.ident(),
             typ: if t.is_sea() { None } else { t.c.icao_type.clone() },
             desc: Some(t.type_name()).filter(|d| d != "UNKNOWN TYPE"),
@@ -119,6 +119,24 @@ impl Sighting {
     pub fn is_sea(&self) -> bool {
         self.kind == "sea"
     }
+}
+
+/// "air", "sea" or "uas" (a civil drone).
+pub fn kind_of(t: &Track) -> &'static str {
+    if t.is_sea() {
+        "sea"
+    } else if t.is_drone() {
+        "uas"
+    } else {
+        "air"
+    }
+}
+
+/// The recorded trails that end after `since`, from the file.
+pub fn trails_since(since: f64) -> Vec<Trail> {
+    let mut v = read_trails_file();
+    v.retain(|t| t.end() >= since);
+    v
 }
 
 fn state_dir() -> Option<PathBuf> {
@@ -330,7 +348,7 @@ impl Recorder {
         let key = t.c.hex.clone();
         let tr = self.trails.entry(key.clone()).or_insert_with(|| Trail {
             id: t.c.hex.clone(),
-            kind: if t.is_sea() { "sea".into() } else { "air".into() },
+            kind: kind_of(t).into(),
             ident: t.c.short_ident(),
             typ: if t.is_sea() { None } else { t.c.icao_type.clone() },
             desc: t.c.desc.clone(),

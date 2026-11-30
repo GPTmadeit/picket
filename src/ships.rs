@@ -281,6 +281,38 @@ pub fn apply_aisstream(fleet: &mut Fleet, v: &Value, now: f64) -> std::result::R
     Ok(())
 }
 
+/// Folds in one message from your own AIS receiver.
+pub fn apply_nmea(fleet: &mut Fleet, m: &crate::nmea::AisMsg, now: f64) {
+    if !(1..=999_999_999).contains(&m.mmsi) {
+        return;
+    }
+    let s = fleet.ship(m.mmsi, now, FeedId::SdrAis.bit());
+    if let (Some(la), Some(lo)) = (m.lat, m.lon)
+        && let Some(p) = position(Some(la), Some(lo))
+    {
+        s.pos = Some(p);
+        s.pos_time = now;
+        s.sog = m.sog;
+        s.cog = m.cog;
+        s.hdg = m.hdg;
+        if m.nav.is_some() {
+            s.nav = m.nav;
+        }
+    }
+    if let Some(n) = &m.name {
+        s.name = Some(n.clone());
+    }
+    if m.ship_type.is_some() {
+        s.ship_type = m.ship_type;
+    }
+    s.call = m.call.clone().or(s.call.take());
+    s.imo = m.imo.or(s.imo);
+    s.dest = m.dest.clone().or(s.dest.take());
+    s.len_m = m.len_m.or(s.len_m);
+    s.beam_m = m.beam_m.or(s.beam_m);
+    s.refresh();
+}
+
 /// Digitraffic's vessel list: names, types and sizes.
 pub fn apply_digitraffic_vessels(fleet: &mut Fleet, v: &Value, now: f64) -> usize {
     let Some(list) = v.as_array() else { return 0 };
@@ -588,6 +620,7 @@ enum DtMsg {
     Vessels(Value),
     Locations(Value),
     Status(FeedStatus),
+    Nmea(crate::nmea::AisMsg),
 }
 
 fn digitraffic_get(agent: &ureq::Agent, path: &str) -> Result<Value> {
@@ -655,14 +688,33 @@ fn digitraffic_loop(shared: Shared, stop: Arc<AtomicBool>, tx: Sender<DtMsg>) {
     }
 }
 
-/// Runs the ship feeds until `stop`, sending the military ships every two seconds.
-pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<AtomicBool>, tx: Sender<M>, wrap: fn(Snapshot) -> M) {
+/// Runs the ship feeds until `stop`, sending the military ships every two seconds. `nmea` are
+/// your own AIS receivers (udp://, tcp:// or serial:// URLs); returns what's wrong with them.
+pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, nmea: &[String], stop: Arc<AtomicBool>, tx: Sender<M>, wrap: fn(Snapshot) -> M) -> Vec<String> {
     let use_ais = feeds.contains(&FeedId::AisStream);
     let use_dt = feeds.contains(&FeedId::Digitraffic);
-    if !use_ais && !use_dt {
-        return;
-    }
     let (dtx, drx) = mpsc::channel();
+    let mut errors = vec![];
+    let mut links = vec![];
+    for u in nmea {
+        match crate::link::Endpoint::parse(u) {
+            Ok(ep @ (crate::link::Endpoint::Udp(_) | crate::link::Endpoint::Tcp(_) | crate::link::Endpoint::Serial(..))) => {
+                let tx = dtx.clone();
+                let mut dec = crate::nmea::Decoder::default();
+                links.push(crate::link::spawn("sdr-ais", ep, crate::link::Framing::Lines, stop.clone(), move |line| {
+                    if let Some(m) = dec.line(line, crate::now()) {
+                        let _ = tx.send(DtMsg::Nmea(m));
+                    }
+                }));
+            }
+            Ok(other) => errors.push(format!("sdr.ais: {} isn't an AIS source (use udp://, tcp:// or serial://)", other.label())),
+            Err(e) => errors.push(format!("sdr.ais: {e:#}")),
+        }
+    }
+    let use_nmea = !links.is_empty();
+    if !use_ais && !use_dt && !use_nmea {
+        return errors;
+    }
     if use_dt {
         let (shared, stop) = (shared.clone(), stop.clone());
         std::thread::Builder::new().name("digitraffic".into()).spawn(move || digitraffic_loop(shared, stop, dtx)).expect("spawning the Digitraffic thread");
@@ -687,6 +739,7 @@ pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<At
                             apply_digitraffic_locations(&mut fleet, &v, now);
                         }
                         DtMsg::Status(s) => dt_status = Some(s),
+                        DtMsg::Nmea(m) => apply_nmea(&mut fleet, &m, now),
                     }
                 }
                 if use_ais {
@@ -703,6 +756,19 @@ pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<At
                     let mut statuses = vec![];
                     if use_ais {
                         statuses.push(ais.status(count(FeedId::AisStream.bit())));
+                    }
+                    if use_nmea {
+                        let st: Vec<crate::link::LinkState> = links.iter().filter_map(|l| l.lock().ok().map(|x| x.clone())).collect();
+                        let up = st.iter().filter(|l| l.up).count();
+                        let mut s = FeedStatus::new(FeedId::SdrAis, up > 0);
+                        s.count = count(FeedId::SdrAis.bit());
+                        s.last_ok = st.iter().filter_map(|l| l.last).reduce(f64::max);
+                        let heard = fleet.ships.values().filter(|x| x.feeds & FeedId::SdrAis.bit() != 0).count();
+                        s.detail = Some(format!("{heard} ships heard · {}", st.iter().map(|l| format!("{} {}", l.label, l.records)).collect::<Vec<_>>().join(", ")));
+                        if up == 0 {
+                            s.error = Some(st.iter().find_map(|l| l.error.clone()).unwrap_or_else(|| crate::ships::CONNECTING.into()));
+                        }
+                        statuses.push(s);
                     }
                     if use_dt {
                         let mut s = dt_status.clone().unwrap_or_else(|| FeedStatus { idle: true, ..FeedStatus::new(FeedId::Digitraffic, true) });
@@ -722,6 +788,7 @@ pub fn spawn<M: Send + 'static>(shared: Shared, feeds: Vec<FeedId>, stop: Arc<At
             ais.drop_connection();
         })
         .expect("spawning the ship thread");
+    errors
 }
 
 #[cfg(test)]
@@ -731,6 +798,20 @@ mod tests {
 
     fn msg(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn your_own_receiver_finds_a_warship() {
+        let mut f = Fleet::default();
+        let pos = crate::nmea::AisMsg { kind: 1, mmsi: 369970123, lat: Some(36.95), lon: Some(-76.33), sog: Some(8.0), cog: Some(10.0), ..Default::default() };
+        apply_nmea(&mut f, &pos, 10.0);
+        assert!(f.military(10.0).is_empty());
+        let st = crate::nmea::AisMsg { kind: 5, mmsi: 369970123, name: Some("USS EXAMPLE".into()), ship_type: Some(35), ..Default::default() };
+        apply_nmea(&mut f, &st, 11.0);
+        let m = f.military(11.0);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].feeds, FeedId::SdrAis.bit());
+        assert_eq!(m[0].gs, Some(8.0));
     }
 
     #[test]

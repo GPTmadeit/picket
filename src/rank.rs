@@ -22,6 +22,7 @@ pub fn role_weight(r: Role) -> u32 {
         Role::Isr => 45,
         Role::Fighter | Role::Warship => 40,
         Role::Uav => 35,
+        Role::Drone => 30,
         Role::Tanker => 30,
         Role::CoastGuard => 25,
         Role::Auxiliary => 20,
