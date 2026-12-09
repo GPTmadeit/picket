@@ -2,6 +2,7 @@
 //! around you.
 
 mod app;
+mod bar;
 mod behavior;
 mod ble;
 mod config;
@@ -94,6 +95,21 @@ enum Cmd {
         #[arg(long, conflicts_with = "uninstall")]
         install: bool,
         /// Linux: stop and remove that service
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Stream what's in range as JSON lines for a desktop bar (the Omarchy plugin in omarchy/)
+    Bar {
+        /// Invented traffic, for trying the panel out
+        #[arg(long)]
+        demo: bool,
+        /// Seconds between state lines
+        #[arg(long, default_value_t = 2.0, value_name = "S")]
+        every: f64,
+        /// Omarchy: install the bar plugin and put picket on the bar, next to the clock
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Omarchy: take it off the bar and remove the plugin
         #[arg(long)]
         uninstall: bool,
     },
@@ -245,6 +261,15 @@ fn main() -> Result<()> {
             } else {
                 cfg.notify &= !no_notify;
                 watch::run(cfg, all)
+            }
+        }
+        Some(Cmd::Bar { demo, every, install, uninstall }) => {
+            if install {
+                bar::install()
+            } else if uninstall {
+                bar::uninstall()
+            } else {
+                bar::run(cfg, demo, every)
             }
         }
         Some(Cmd::Log { hours, top, json }) => watch::log(&cfg, hours.max(0.1), top, json),
@@ -831,6 +856,7 @@ fn cmd_update(check_only: bool) -> Result<()> {
             update::install(&u)?;
             println!("updated to {} (was {current})", u.version);
             watch::restart_service_if_installed();
+            bar::refresh_plugin_if_installed();
         }
     }
     Ok(())

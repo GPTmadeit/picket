@@ -152,6 +152,17 @@ Remote ID is public by design and its operator positions are approximate. Treat 
 - **Export.** `x` writes everything on the scope, with each contact's recent track and any drone operator, to KML, GeoJSON and CSV in `~/.local/state/picket/exports/`. `picket export --hours 24` does the same for the tracks recorded near you (`--format kml`, `--out DIR`). KML tracks carry timestamps, so Google Earth's time slider replays them.
 - **TAK.** Set `cot_out = "udp://239.2.3.1:6969"` and every contact on the scope goes out as a Cursor on Target event every five seconds, drone operators too, to ATAK, WinTAK or iTAK on your network. Affiliation is always "unknown": knowing whose aircraft it is isn't knowing it's friendly. It also works from `picket watch`, which makes a headless TAK feeder.
 
+### In the Omarchy bar
+
+On [Omarchy](https://omarchy.org), picket can sit in the bar at the top of the screen, beside the clock: a radar icon with the number of contacts in range, which turns to the alert colour when something is inside your alert radius or squawking an emergency. Click it and a scope drops down, the way the calendar drops down from the clock, with the map around you, a live sweep, the nearest contacts, the one you've picked, and the latest events. Click a blip or a row to pick it, use the arrow keys to step through them, and Enter (or a right or middle click on the icon) opens the full scope in a terminal.
+
+```sh
+picket bar --install     # puts the plugin in ~/.config/omarchy/plugins and picket on the bar
+picket bar --uninstall   # takes it off again
+```
+
+The icon is fed by `picket bar`, which runs while the widget is on the bar: it follows the same feeds as the scope, keeps the sightings log, and prints a line of JSON every two seconds (contacts as range and bearing from home, never coordinates). aisstream.io takes one connection per key, so while the full scope or `picket watch` is running the bar leaves ships to them. `picket update` refreshes the plugin too, and the bar picks up the new binary on its own. To try it with invented traffic, set the widget's `demo` option: `omarchy bar set gptmadeit.picket demo true --json`.
+
 ### Keys
 
 | Key | Does |

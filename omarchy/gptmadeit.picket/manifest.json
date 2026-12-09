@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "gptmadeit.picket",
+  "name": "picket",
+  "version": "1.0.0",
+  "author": "GPTmadeit",
+  "license": "MIT",
+  "description": "Military aircraft and ships around you, as a radar dropdown in the bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "picket",
+    "description": "Radar dropdown of military aircraft and ships in range",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "defaults": {
+      "binary": "",
+      "demo": false
+    },
+    "schema": [
+      {
+        "key": "binary",
+        "type": "string",
+        "label": "picket binary (blank: ~/.local/bin/picket)",
+        "defaultValue": ""
+      },
+      {
+        "key": "demo",
+        "type": "boolean",
+        "label": "Invented traffic (demo)",
+        "defaultValue": false
+      }
+    ]
+  }
+}

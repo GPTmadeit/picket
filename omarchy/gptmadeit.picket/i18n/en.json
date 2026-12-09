@@ -1,0 +1,23 @@
+{
+  "status.live": "LIVE",
+  "status.demo": "DEMO",
+  "status.waiting": "WAITING FOR FEEDS",
+  "status.down": "PICKET NOT RUNNING",
+  "header.range": "%1 NM",
+  "count.inRange": "IN RANGE",
+  "count.air": "AIR",
+  "count.sea": "SEA",
+  "count.world": "WORLD",
+  "section.contacts": "NEAREST",
+  "section.events": "EVENTS",
+  "section.notable": "MOST NOTABLE UP NOW",
+  "section.selected": "SELECTED",
+  "empty.quiet": "Nothing military in range right now.",
+  "empty.nearest": "Nearest: %1 at %2 NM",
+  "empty.down": "Couldn't start picket. Is it installed at ~/.local/bin/picket?",
+  "action.openScope": "Open the full scope",
+  "detail.range": "%1 NM · %2°",
+  "detail.speed": "%1 KT",
+  "emergency": "EMERGENCY",
+  "note.shipsYielded": "Ships are on the full scope while it's open (aisstream allows one connection)."
+}
