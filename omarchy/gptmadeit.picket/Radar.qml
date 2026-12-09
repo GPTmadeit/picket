@@ -147,7 +147,7 @@ Item {
       // Most important first; a label that would overlap one already drawn
       // is left out.
       var taken = []
-      for (var p = 0; p < places.length && taken.length < 8; p++) {
+      for (var p = 0; p < places.length && taken.length < 12; p++) {
         var pl = places[p]
         var px = cx + pl.x * R, py = cy - pl.y * R
         var name = String(pl.name).slice(0, 18)

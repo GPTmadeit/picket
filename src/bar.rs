@@ -27,14 +27,14 @@ fn r1(x: f64) -> f64 {
 
 /// Coastlines, lakes, borders and states around `home` out to `range` NM, as polylines in scope
 /// units (east, north) / range, so the bezel is the unit circle. Points closer than about one
-/// pixel of a 300 px scope are dropped; segments well outside the bezel are cut.
+/// pixel of a 480 px scope are dropped; segments well outside the bezel are cut.
 pub fn map_lines(map: &MapData, home: LatLon, range: f64) -> Value {
     let proj = Projection::new(home);
-    let nm_per_px = 2.0 * range / 300.0;
+    let nm_per_px = 2.0 * range / 480.0;
     let detailed = nm_per_px < 1.1;
     let z = scope::map_zoom(nm_per_px);
     let bbox = GeoBox::around(home, range * 1.1 + 1.0);
-    let step = 1.0 / 150.0;
+    let step = 1.0 / 240.0;
     let mut out = serde_json::Map::new();
     for (name, kind, extra) in [("coast", Kind::Coast, 3.0), ("lake", Kind::Lake, 1.0), ("border", Kind::Border, 3.0), ("state", Kind::State, 0.5)] {
         let layer = map.layer(kind, detailed);
@@ -87,7 +87,7 @@ pub fn map_lines(map: &MapData, home: LatLon, range: f64) -> Value {
         .collect();
     let mut places = places;
     places.sort_by_key(|p| p["rank"].as_u64().unwrap_or(99));
-    places.truncate(14);
+    places.truncate(20);
     json!({"type": "map", "range_nm": range, "lines": out, "places": places})
 }
 

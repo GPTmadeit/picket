@@ -100,7 +100,7 @@ Panel {
     open: root.opened
     centerOnBar: false
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(600))
+    contentWidth: panel.fittedContentWidth(Style.space(860))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -183,7 +183,7 @@ Panel {
 
             Radar {
               id: radar
-              width: Style.space(300)
+              width: Style.space(480)
               height: width
               mapData: root.feedMap
               contacts: root.contacts
@@ -216,7 +216,7 @@ Panel {
                     required property var modelData
                     Label {
                       text: String(modelData.v)
-                      font.pixelSize: Style.font.display
+                      font.pixelSize: Style.font.displayLarge
                       font.bold: true
                     }
                     PanelSectionHeader {
@@ -324,7 +324,7 @@ Panel {
             PanelSectionHeader { text: strings.t("section.contacts"); foreground: root.fg; fontFamily: root.fontFamily }
 
             Repeater {
-              model: root.contacts.slice(0, 7)
+              model: root.contacts.slice(0, 9)
               Rectangle {
                 required property var modelData
                 readonly property bool isSel: root.selected && modelData.hex === root.selected.hex
@@ -342,7 +342,7 @@ Panel {
                   Label { width: Style.space(16); text: modelData.symbol; color: modelData.emergency ? Commons.Color.urgent : Commons.Color.accent }
                   Label { width: Style.space(120); text: modelData.ident; font.bold: true }
                   Label { width: Style.space(48); text: modelData.type || modelData.role; color: root.dim }
-                  Label { width: Style.space(150); text: root.clip(modelData.name || modelData.role_name, 22); color: root.dim }
+                  Label { width: Style.space(300); text: root.clip(modelData.name || modelData.role_name, 38); color: root.dim }
                   Label { width: Style.space(82); text: root.num(modelData.range_nm, 1) + " " + root.pad3(modelData.bearing) + "°"; horizontalAlignment: Text.AlignRight }
                   Label { width: Style.space(64); text: modelData.alt || ""; color: root.dim; horizontalAlignment: Text.AlignRight }
                 }
@@ -371,7 +371,7 @@ Panel {
                 spacing: Style.space(10)
                 Label { width: Style.space(16); text: modelData.symbol; color: Commons.Color.accent }
                 Label { width: Style.space(120); text: modelData.ident; font.bold: true }
-                Label { width: Style.space(220); text: root.clip(modelData.notable || modelData.name || modelData.role_name, 30); color: root.dim }
+                Label { width: Style.space(400); text: root.clip(modelData.notable || modelData.name || modelData.role_name, 52); color: root.dim }
                 Label { text: root.num(modelData.range_nm) + " NM " + root.pad3(modelData.bearing) + "°"; color: root.dim }
               }
             }
@@ -385,7 +385,7 @@ Panel {
 
             PanelSectionHeader { text: strings.t("section.events"); foreground: root.fg; fontFamily: root.fontFamily }
             Repeater {
-              model: root.feedEvents.slice(0, 5)
+              model: root.feedEvents.slice(0, 6)
               Row {
                 required property var modelData
                 spacing: Style.space(10)
